@@ -121,5 +121,32 @@ _rows = list(csv.DictReader(open(_csv))) if os.path.exists(_csv) else []
 check(bool(_rows) and all(float(r['iLIS']) > 0 for r in _rows),
       'end-to-end .pkl PAE with --allow-pickle produces a positive iLIS (%s)' % [r.get('iLIS') for r in _rows])
 
+# ---- 7. 2D 1-aa cLIR contact SQLite sidecar (--save-2d-sidecar / --2d-only / --merge-2d) --
+import sqlite3 as _sqlite3
+_sdir = tempfile.mkdtemp()
+_l2d_path = os.path.join(_sdir, 'dimer_2d.l2d.sqlite')
+subprocess.run(
+    [sys.executable, os.path.join(ROOT, 'lis.py'), job,
+     '-d', _sdir, '--save-2d-sidecar', '--sidecar-out', _l2d_path, '--no-skip-existing'],
+    check=True, capture_output=True,
+)
+check(os.path.exists(_l2d_path), '--save-2d-sidecar creates .l2d.sqlite file')
+_conn = _sqlite3.connect(_l2d_path)
+_c2d = _conn.execute('SELECT job_name, chain_i, chain_j, n_contacts, blob FROM contacts_2d').fetchall()
+_nseq = _conn.execute('SELECT COUNT(*) FROM sequences').fetchone()[0]
+_conn.close()
+check(len(_c2d) == 1 and _c2d[0][3] > 0 and _nseq >= 1,
+      'contacts_2d stores 1-aa contact blob and sequences (rows=%d, n_contacts=%s)' % (len(_c2d), _c2d[0][3] if _c2d else 0))
+_dec = lis.unpack_l2d2_1aa(_c2d[0][4]) if _c2d else {}
+check(bool(_dec) and int(_dec['res_i'].size) == _c2d[0][3] and float(_dec['clis'].max()) > 0.0,
+      'unpack_l2d2_1aa decodes bidirectional cLIS and residue coordinates')
+
+_merged = os.path.join(_sdir, 'merged.l2d.sqlite')
+subprocess.run(
+    [sys.executable, os.path.join(ROOT, 'lis.py'), '--merge-2d', _merged, _l2d_path],
+    check=True, capture_output=True,
+)
+check(os.path.exists(_merged), '--merge-2d writes merged master .l2d.sqlite')
+
 print(('\nALL PASS' if not failures else '\nFAILED: %d check(s)' % len(failures)))
 sys.exit(1 if failures else 0)

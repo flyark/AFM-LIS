@@ -100,12 +100,20 @@ python lis.py /path/to/predictions/ -v
 
 # Reprocess all (ignore existing results)
 python lis.py /path/to/predictions/ --no-skip-existing
+
+# Also write a compact 2D 1-aa cLIR contact sidecar (.l2d.sqlite)
+python lis.py /path/to/predictions/ --save-2d-sidecar
+
+# Write only the 2D SQLite sidecar (skip CSV) or merge batch shards
+python lis.py /path/to/predictions/ --2d-only --sidecar-out contacts.l2d.sqlite
+python lis.py --merge-2d master.l2d.sqlite batch_*.l2d.sqlite
 ```
 
 **Features:**
 - Auto-detects prediction platform from filenames
 - Handles `.gz` and `.xz` compressed files transparently
 - Incremental CSV output — safe to interrupt and resume
+- Optional compact 2D 1-aa contact map SQLite export (`--save-2d-sidecar`, `--2d-only`, `--sidecar-out`, `--min-ilis-2d`, `--merge-2d`) storing bidirectional per-contact PAE confidence, rank support bitmasks, pLDDT, and chain sequences
 - Progress bar with elapsed time and ETA
 - Parallel processing with `--workers`
 - Output sorted by name and rank

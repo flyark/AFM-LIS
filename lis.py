@@ -26,21 +26,90 @@ Dependencies: numpy, scipy
 
 import argparse
 import gzip
+import hashlib
 import io
+import itertools
 import json
 import lzma
 import math
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tarfile
 import tempfile
+import weakref
 import zipfile
-from collections import OrderedDict
+import zlib
+from collections import OrderedDict, defaultdict
 
 import numpy as np
-from scipy.spatial.distance import pdist, squareform
+try:
+    from scipy.spatial import cKDTree
+    from scipy.spatial.distance import pdist, squareform
+except ImportError:
+    cKDTree = None
+    pdist = None
+    squareform = None
+
+try:
+    import orjson as _orjson
+    def _fast_json_loads(s):
+        return _orjson.loads(s)
+except Exception:
+    def _fast_json_loads(s):
+        return json.loads(s)
+
+
+def _strip_unused_json_arrays(text, keep_key=None):
+    """Excise large unused numeric arrays (e.g. AF3's ~110 MB contact_probs) from
+    JSON text before parsing, replacing their values with null. Safe because
+    numeric JSON arrays never contain quotes or object braces; caller falls back
+    to parsing the original text if anything looks unexpected."""
+    if not isinstance(text, str) or len(text) < 500_000:
+        return text
+    for raw_key in ('contact_probs', 'token_pair_pde'):
+        if keep_key == raw_key:
+            continue
+        needle = f'"{raw_key}"'
+        idx = text.find(needle)
+        if idx == -1:
+            continue
+        n = len(text)
+        j = idx + len(needle)
+        while j < n and text[j] in ' \t\r\n':
+            j += 1
+        if j >= n or text[j] != ':':
+            continue
+        j += 1
+        while j < n and text[j] in ' \t\r\n':
+            j += 1
+        if j >= n or text[j] != '[':
+            continue
+        next_q = text.find('"', j + 1)
+        search_end = next_q if next_q != -1 else n
+        end_br = text.rfind(']', j, search_end)
+        if end_br > j and text.find('{', j, end_br) == -1:
+            text = text[:j] + 'null' + text[end_br + 1:]
+    return text
+
+
+def _pae_2d_to_f32(rows):
+    """Convert a 2D JSON list of numbers to float32 ndarray (fast C flat-iter path for large matrices)."""
+    r = len(rows)
+    if r >= 500:
+        c = len(rows[0]) if r > 0 and isinstance(rows[0], list) else 0
+        if c > 0:
+            try:
+                return np.fromiter(
+                    itertools.chain.from_iterable(rows),
+                    dtype=np.float32,
+                    count=r * c,
+                ).reshape(r, c)
+            except (TypeError, ValueError):
+                pass
+    return np.array(rows, dtype=np.float32)
 
 # ============================================================================
 # Constants
@@ -230,23 +299,39 @@ def _make_dir_reader(file_map):
     return read_fn
 
 
+def _close_zip_cache(cache):
+    for zf in cache.values():
+        try:
+            zf.close()
+        except Exception:
+            pass
+    cache.clear()
+
+
 def _make_zip_reader(file_map):
-    """Create a reader function for zip-based file_map."""
+    """Create a reader function for zip-based file_map with cached ZipFile handles."""
+    zf_cache = {}
+
+    def _get_zf(zip_path):
+        zf = zf_cache.get(zip_path)
+        if zf is None or zf.fp is None:
+            zf = zipfile.ZipFile(zip_path)
+            zf_cache[zip_path] = zf
+        return zf
+
     def read_fn(name):
         entry = file_map.get(name)
         if entry is None:
             return None
         if isinstance(entry, tuple) and len(entry) == 2:
             zip_path, raw_name = entry
-            with zipfile.ZipFile(zip_path) as zf:
-                data = zf.read(raw_name)
+            data = _get_zf(zip_path).read(raw_name)
             return _decode_content(raw_name, data)
         # Nested zip case
         chain = entry
         outer_zip_path, first_nested_entry = chain[0]
         remaining = chain[1:]
-        with zipfile.ZipFile(outer_zip_path) as zf:
-            data = zf.read(first_nested_entry)
+        data = _get_zf(outer_zip_path).read(first_nested_entry)
         tmp_paths = []
         try:
             for step in remaining:
@@ -264,6 +349,8 @@ def _make_zip_reader(file_map):
                     pass
         final_name = remaining[-1][0] if remaining else first_nested_entry
         return _decode_content(final_name, data)
+
+    weakref.finalize(read_fn, _close_zip_cache, zf_cache)
     return read_fn
 
 
@@ -1080,7 +1167,7 @@ def _find_from_manifest(manifest, filenames):
 # PAE Extraction
 # ============================================================================
 
-def extract_pae(pae_source, read_fn, pae_key=None, allow_pickle=False):
+def extract_pae(pae_source, read_fn, pae_key=None, allow_pickle=False, parsed_data=None):
     """Extract PAE matrix from a file. Returns 2D numpy array or None.
 
     pae_key, if given (from a lis.json manifest), is tried first so a non-standard JSON
@@ -1090,6 +1177,8 @@ def extract_pae(pae_source, read_fn, pae_key=None, allow_pickle=False):
     result_*.pkl). Off by default because unpickling executes arbitrary code; it is only
     reachable via an explicit manifest 'pae' entry plus the --allow-pickle flag.
     """
+    if parsed_data is not None:
+        return _extract_pae_from_json_obj(parsed_data, pae_key=pae_key)
     if not pae_source:
         return None
     content = read_fn(pae_source)
@@ -1167,16 +1256,24 @@ def extract_pae(pae_source, read_fn, pae_key=None, allow_pickle=False):
     if not isinstance(content, str):
         return None
     try:
-        data = json.loads(content)
-    except json.JSONDecodeError:
+        stripped = _strip_unused_json_arrays(content, keep_key=pae_key)
+        try:
+            data = _fast_json_loads(stripped)
+        except Exception:
+            data = _fast_json_loads(content)
+    except Exception:
         return None
+    return _extract_pae_from_json_obj(data, pae_key=pae_key)
+
+
+def _extract_pae_from_json_obj(data, pae_key=None):
 
     # Manifest-declared PAE key wins (lets a non-standard key be read).
     if pae_key and isinstance(data, dict) and pae_key in data:
         v = data[pae_key]
         if isinstance(v, list) and v:
             if isinstance(v[0], list):
-                return np.array(v, dtype=np.float32)
+                return _pae_2d_to_f32(v)
             n = int(round(math.sqrt(len(v))))
             if n * n == len(v):
                 return np.array(v, dtype=np.float32).reshape(n, n)
@@ -1185,31 +1282,34 @@ def extract_pae(pae_source, read_fn, pae_key=None, allow_pickle=False):
     if 'pae' in data and isinstance(data['pae'], list):
         pae = data['pae']
         if isinstance(pae[0], list):
-            return np.array(pae, dtype=np.float32)
+            return _pae_2d_to_f32(pae)
         n = int(round(math.sqrt(len(pae))))
         if n * n == len(pae):
             return np.array(pae, dtype=np.float32).reshape(n, n)
 
     # AlphaFold DB format: [{predicted_aligned_error: [[...]]}]
     if isinstance(data, list) and data and 'predicted_aligned_error' in (data[0] if isinstance(data[0], dict) else {}):
-        return np.array(data[0]['predicted_aligned_error'], dtype=np.float32)
+        return _pae_2d_to_f32(data[0]['predicted_aligned_error'])
 
     # Direct predicted_aligned_error field
     if 'predicted_aligned_error' in data:
         pae = data['predicted_aligned_error']
         if isinstance(pae, list) and isinstance(pae[0], list):
-            return np.array(pae, dtype=np.float32)
+            return _pae_2d_to_f32(pae)
 
     # Boltz confidence JSON pae_matrix
     for key in ('pae_matrix', 'predicted_aligned_error_matrix'):
         if key in data:
-            return np.array(data[key], dtype=np.float32)
+            v = data[key]
+            if isinstance(v, list) and v and isinstance(v[0], list):
+                return _pae_2d_to_f32(v)
+            return np.array(v, dtype=np.float32)
 
     # Tamarind AF3 / OpenFold3: pde key
     if 'pde' in data and isinstance(data['pde'], list):
         pde = data['pde']
         if isinstance(pde[0], list):
-            return np.array(pde, dtype=np.float32)
+            return _pae_2d_to_f32(pde)
         n = int(round(math.sqrt(len(pde))))
         if n * n == len(pde):
             return np.array(pde, dtype=np.float32).reshape(n, n)
@@ -1218,7 +1318,7 @@ def extract_pae(pae_source, read_fn, pae_key=None, allow_pickle=False):
     if 'token_pair_pae' in data and isinstance(data['token_pair_pae'], list):
         pae = data['token_pair_pae']
         if isinstance(pae[0], list):
-            return np.array(pae, dtype=np.float32)
+            return _pae_2d_to_f32(pae)
 
     return None
 
@@ -1234,16 +1334,21 @@ def _unwrap(v):
     return v
 
 
-def extract_confidence_scores(confidence_path, read_fn):
+def extract_confidence_scores(confidence_path, read_fn, parsed_data=None):
     """Extract pTM, ipTM, chain_pair_iptm, pLDDT, etc. from confidence JSON."""
-    if not confidence_path:
-        return {}
-    content = read_fn(confidence_path)
-    if not content or not isinstance(content, str):
-        return {}
-    try:
-        data = json.loads(content)
-    except json.JSONDecodeError:
+    if parsed_data is not None:
+        data = parsed_data
+    else:
+        if not confidence_path:
+            return {}
+        content = read_fn(confidence_path)
+        if not content or not isinstance(content, str):
+            return {}
+        try:
+            data = _fast_json_loads(content)
+        except Exception:
+            return {}
+    if not isinstance(data, dict):
         return {}
 
     scores = {}
@@ -1421,7 +1526,7 @@ def _fill_residue_gaps(residues):
     for chain, byres in polymer.items():
         lo, hi = min(byres), max(byres)
         for n in range(lo, hi + 1):
-            out.append(byres.get(n) or {'chain': chain, 'resnum': n, 'x': float('nan'), 'y': float('nan'), 'z': float('nan'), 'has_p': False})
+            out.append(byres.get(n) or {'chain': chain, 'resnum': n, 'x': float('nan'), 'y': float('nan'), 'z': float('nan'), 'has_p': False, 'comp': 'UNK'})
     return out + het
 
 
@@ -1857,14 +1962,318 @@ def parse_bfactors_per_residue(text, fmt):
     return bfactors
 
 
-def compute_chain_plddt(struct_text, fmt):
+def compute_chain_plddt(struct_text, fmt, bfs=None):
     """Compute per-chain average pLDDT from B-factors."""
-    bfs = parse_bfactors_per_residue(struct_text, fmt)
+    if bfs is None:
+        bfs = parse_bfactors_per_residue(struct_text, fmt)
     chain_vals = {}
     for key, val in bfs.items():
         chain = key.split(':')[0]
         chain_vals.setdefault(chain, []).append(val)
     return {c: sum(v) / len(v) for c, v in chain_vals.items() if v}
+
+
+def _parse_structure_all(text, fmt):
+    """Single-pass parser returning (chain_info, coords, ca_coords, bfactors).
+
+    Produces results identical to calling get_chains_from_structure(),
+    parse_structure_coords(), parse_structure_ca_coords(), and
+    parse_bfactors_per_residue() separately, while scanning the structure text
+    once and skipping non-(CB/CA/P/C4') ATOM lines before float conversion.
+    """
+    cb_residues = OrderedDict()
+    ca_residues = OrderedDict()
+    bfactors = {}
+    het_seq = {}
+    het_idx = 0
+    chain_types = {}
+
+    if fmt == 'pdb':
+        for line in text.split('\n'):
+            nline = len(line)
+            if nline < 26:
+                continue
+            is_atom = line.startswith('ATOM')
+            is_het = (not is_atom) and line.startswith('HETATM')
+            if not is_atom and not is_het:
+                continue
+            atom_name = line[12:16].strip()
+            if is_atom and atom_name not in ('CB', 'CA', 'P', "C4'"):
+                continue
+            comp_id = line[17:20].strip().upper()
+            chain = line[21:22].strip() or 'A'
+
+            if is_atom:
+                if atom_name == 'P' or (atom_name == "C4'" and comp_id in NUCLEIC_COMP):
+                    chain_types[chain] = 'dna' if comp_id.startswith('D') else 'rna'
+                elif atom_name == 'CA' and chain not in chain_types:
+                    chain_types[chain] = 'protein'
+
+                if nline >= 54:
+                    try:
+                        resnum = int(line[22:26].strip())
+                    except ValueError:
+                        continue
+                    key = f'{chain}:{resnum}'
+
+                    if nline >= 66 and (atom_name in ('CA', 'P') or (atom_name == "C4'" and comp_id in NUCLEIC_COMP and key not in bfactors)):
+                        try:
+                            bfactors[key] = float(line[60:66].strip())
+                        except ValueError:
+                            pass
+
+                    try:
+                        x = float(line[30:38])
+                        y = float(line[38:46])
+                        z = float(line[46:54])
+                    except ValueError:
+                        continue
+
+                    if atom_name == 'CB':
+                        cb_residues[key] = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': False, 'comp': comp_id}
+                    elif atom_name == 'CA':
+                        if comp_id == 'GLY' and key not in cb_residues:
+                            cb_residues[key] = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': False, 'comp': comp_id}
+                        ca_residues[key] = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': False}
+                    elif atom_name == 'P':
+                        rec = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': True, 'comp': comp_id}
+                        cb_residues[key] = rec
+                        ca_residues[key] = rec
+                    elif atom_name == "C4'" and comp_id in NUCLEIC_COMP:
+                        if key not in cb_residues:
+                            cb_residues[key] = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': True, 'comp': comp_id}
+                        if key not in ca_residues:
+                            ca_residues[key] = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': True}
+            else:
+                # HETATM
+                if comp_id in ION_NAMES:
+                    chain_types[chain] = 'ion'
+                elif atom_name == 'CA' or comp_id in MOD_AA:
+                    chain_types[chain] = 'protein'
+                elif chain not in chain_types:
+                    chain_types[chain] = 'glycan'
+
+                if nline >= 66:
+                    try:
+                        bf = float(line[60:66].strip())
+                    except ValueError:
+                        bf = None
+                    if bf is not None:
+                        stored_mod = False
+                        if comp_id in MOD_AA:
+                            try:
+                                rn_bf = int(line[22:26].strip())
+                                bfactors[f'{chain}:{rn_bf}'] = bf
+                                stored_mod = True
+                            except ValueError:
+                                pass
+                        if not stored_mod:
+                            idx = het_seq.get(chain, 0) + 1
+                            het_seq[chain] = idx
+                            bfactors[f'{chain}:{idx}'] = bf
+
+                if nline >= 54:
+                    try:
+                        x = float(line[30:38])
+                        y = float(line[38:46])
+                        z = float(line[46:54])
+                    except ValueError:
+                        continue
+                    if comp_id in ION_NAMES:
+                        cb_residues[f'ion:{chain}:{het_idx}'] = {'chain': chain, 'resnum': 1, 'x': x, 'y': y, 'z': z, 'has_p': False, 'comp': comp_id}
+                    else:
+                        cb_residues[f'het:{chain}:{het_idx}'] = {'chain': chain, 'resnum': 1, 'x': x, 'y': y, 'z': z, 'has_p': 'P' in atom_name, 'comp': comp_id}
+                    if atom_name == 'CA' and comp_id in MOD_AA:
+                        try:
+                            rn = int(line[22:26].strip())
+                        except ValueError:
+                            rn = 1
+                        ca_residues[f'het:{chain}:{het_idx}'] = {'chain': chain, 'resnum': rn, 'x': x, 'y': y, 'z': z, 'has_p': False}
+                    else:
+                        ca_residues[f'het:{chain}:{het_idx}'] = {'chain': chain, 'resnum': 1, 'x': float('nan'), 'y': float('nan'), 'z': float('nan'), 'has_p': False}
+                    het_idx += 1
+
+        fill = fill_residue_gaps()
+        coords = _fill_residue_gaps(cb_residues) if fill else list(cb_residues.values())
+        ca_coords = _fill_residue_gaps(ca_residues) if fill else list(ca_residues.values())
+
+        chain_order = []
+        chain_counts = OrderedDict()
+        for c in coords:
+            ch = c['chain']
+            if ch not in chain_counts:
+                chain_order.append(ch)
+                chain_counts[ch] = 0
+            chain_counts[ch] += 1
+        chain_info = {
+            'names': chain_order,
+            'sizes': [chain_counts[c] for c in chain_order],
+            'types': [chain_types.get(c, 'protein') for c in chain_order],
+        }
+    else:
+        chain_order = []
+        chain_counts = OrderedDict()
+        seen_residues = set()
+        in_atom_site = False
+        col_names = []
+        col_resolved = False
+        i_group = i_atom = i_comp = i_chain = i_seq = i_x = i_y = i_z = i_bf = -1
+        nan_f = float('nan')
+
+        for line in text.split('\n'):
+            if line.startswith('_atom_site.'):
+                in_atom_site = True
+                col_resolved = False
+                col_names.append(line.strip().split('.')[1])
+                continue
+            if not in_atom_site:
+                continue
+            if not line or line[0] == '#':
+                continue
+            if line.startswith('loop_') or line[0] == '_':
+                in_atom_site = False
+                continue
+            parts = line.split()
+            if not parts or parts[0] not in ('ATOM', 'HETATM'):
+                continue
+
+            if not col_resolved:
+                cmap = {name: idx for idx, name in enumerate(col_names)}
+                i_group = cmap.get('group_PDB', -1)
+                i_atom = cmap.get('label_atom_id', -1)
+                i_comp = cmap.get('label_comp_id', -1)
+                i_chain = cmap.get('label_asym_id', -1)
+                i_seq = cmap.get('label_seq_id', -1)
+                i_x = cmap.get('Cartn_x', -1)
+                i_y = cmap.get('Cartn_y', -1)
+                i_z = cmap.get('Cartn_z', -1)
+                i_bf = cmap.get('B_iso_or_equiv', -1)
+                col_resolved = True
+
+            nparts = len(parts)
+            group_pdb = parts[i_group] if 0 <= i_group < nparts else ''
+            if group_pdb == 'ATOM':
+                atom_name = _unquote_cif(parts[i_atom]) if 0 <= i_atom < nparts else ''
+                if atom_name not in ('CB', 'CA', 'P', "C4'"):
+                    continue
+                comp_id = parts[i_comp].upper() if 0 <= i_comp < nparts else ''
+                chain = parts[i_chain] if 0 <= i_chain < nparts else ''
+                res_seq = parts[i_seq] if 0 <= i_seq < nparts else ''
+
+                if atom_name in ('CA', 'P') or (atom_name == "C4'" and comp_id in NUCLEIC_COMP):
+                    rkey = f'{chain}:{res_seq}'
+                    if rkey not in seen_residues:
+                        seen_residues.add(rkey)
+                        if atom_name in ('P', "C4'"):
+                            chain_types[chain] = 'dna' if comp_id.startswith('D') else 'rna'
+                        elif chain not in chain_types:
+                            chain_types[chain] = 'protein'
+                        if chain not in chain_counts:
+                            chain_order.append(chain)
+                            chain_counts[chain] = 0
+                        chain_counts[chain] += 1
+
+                try:
+                    resnum = int(res_seq)
+                except ValueError:
+                    continue
+                key = f'{chain}:{resnum}'
+
+                if 0 <= i_bf < nparts and (atom_name in ('CA', 'P') or (atom_name == "C4'" and comp_id in NUCLEIC_COMP and key not in bfactors)):
+                    try:
+                        bfactors[key] = float(parts[i_bf])
+                    except ValueError:
+                        pass
+
+                if 0 <= i_x < nparts and 0 <= i_y < nparts and 0 <= i_z < nparts:
+                    try:
+                        x = float(parts[i_x])
+                        y = float(parts[i_y])
+                        z = float(parts[i_z])
+                    except ValueError:
+                        continue
+                    if atom_name == 'CB':
+                        cb_residues[key] = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': False, 'comp': comp_id}
+                    elif atom_name == 'CA':
+                        if comp_id == 'GLY' and key not in cb_residues:
+                            cb_residues[key] = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': False, 'comp': comp_id}
+                        ca_residues[key] = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': False}
+                    elif atom_name == 'P':
+                        rec = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': True, 'comp': comp_id}
+                        cb_residues[key] = rec
+                        ca_residues[key] = rec
+                    elif atom_name == "C4'" and comp_id in NUCLEIC_COMP:
+                        if key not in cb_residues:
+                            cb_residues[key] = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': True, 'comp': comp_id}
+                        if key not in ca_residues:
+                            ca_residues[key] = {'chain': chain, 'resnum': resnum, 'x': x, 'y': y, 'z': z, 'has_p': True}
+            elif group_pdb == 'HETATM':
+                atom_name = _unquote_cif(parts[i_atom]) if 0 <= i_atom < nparts else ''
+                comp_id = parts[i_comp].upper() if 0 <= i_comp < nparts else ''
+                chain = parts[i_chain] if 0 <= i_chain < nparts else ''
+                res_seq = parts[i_seq] if 0 <= i_seq < nparts else ''
+
+                if comp_id in ION_NAMES:
+                    chain_types[chain] = 'ion'
+                elif atom_name == 'CA' or comp_id in MOD_AA:
+                    chain_types[chain] = 'protein'
+                elif chain not in chain_types:
+                    chain_types[chain] = 'glycan'
+                if chain not in chain_counts:
+                    chain_order.append(chain)
+                    chain_counts[chain] = 0
+                chain_counts[chain] += 1
+
+                if 0 <= i_bf < nparts:
+                    try:
+                        bf = float(parts[i_bf])
+                    except ValueError:
+                        bf = None
+                    if bf is not None:
+                        try:
+                            rn_bf = int(res_seq)
+                            bfactors[f'{chain}:{rn_bf}'] = bf
+                        except ValueError:
+                            idx = het_seq.get(chain, 0) + 1
+                            het_seq[chain] = idx
+                            bfactors[f'{chain}:{idx}'] = bf
+
+                if 0 <= i_x < nparts and 0 <= i_y < nparts and 0 <= i_z < nparts:
+                    try:
+                        x = float(parts[i_x])
+                        y = float(parts[i_y])
+                        z = float(parts[i_z])
+                    except ValueError:
+                        continue
+                    if comp_id in ION_NAMES:
+                        cb_residues[f'ion:{chain}:{het_idx}'] = {'chain': chain, 'resnum': 1, 'x': x, 'y': y, 'z': z, 'has_p': False, 'comp': comp_id}
+                    else:
+                        cb_residues[f'het:{chain}:{het_idx}'] = {'chain': chain, 'resnum': 1, 'x': x, 'y': y, 'z': z, 'has_p': 'P' in atom_name, 'comp': comp_id}
+                    if atom_name == 'CA' and comp_id in MOD_AA:
+                        try:
+                            rn = int(res_seq)
+                        except ValueError:
+                            rn = 1
+                        ca_residues[f'het:{chain}:{het_idx}'] = {'chain': chain, 'resnum': rn, 'x': x, 'y': y, 'z': z, 'has_p': False}
+                    else:
+                        ca_residues[f'het:{chain}:{het_idx}'] = {'chain': chain, 'resnum': 1, 'x': nan_f, 'y': nan_f, 'z': nan_f, 'has_p': False}
+                    het_idx += 1
+
+        coords = list(cb_residues.values())
+        ca_coords = list(ca_residues.values())
+        chain_info = {
+            'names': chain_order,
+            'sizes': [chain_counts[c] for c in chain_order],
+            'types': [chain_types.get(c, 'protein') for c in chain_order],
+        }
+
+    # Auto-scale 0–1 pLDDT to 0–100 (e.g. ESMFold2 native PDB stores pLDDT on 0–1).
+    if bfactors:
+        mx = max(bfactors.values())
+        if 0 < mx <= 1.0:
+            bfactors = {k: v * 100.0 for k, v in bfactors.items()}
+
+    return chain_info, coords, ca_coords, bfactors
 
 
 # ============================================================================
@@ -1875,22 +2284,71 @@ def compute_contact_map(coords, threshold=8):
     """Compute NxN binary contact map from Cb coordinates.
 
     Uses Cb-Cb distance <= threshold (with 4A adjustment for phosphorus atoms).
+    Uses scipy.spatial.cKDTree for O(N) spatial lookup on large structures while
+    matching dense pdist/squareform bit-for-bit (including NaN rows and diagonal).
     """
     n = len(coords)
     if n == 0:
         return np.zeros((0, 0), dtype=np.uint8), 0
 
-    xyz = np.array([[c['x'], c['y'], c['z']] for c in coords])
-    has_p = np.array([c['has_p'] for c in coords])
+    xyz = np.array([[c['x'], c['y'], c['z']] for c in coords], dtype=np.float64)
+    has_p = np.array([c['has_p'] for c in coords], dtype=bool)
 
-    distances = squareform(pdist(xyz))
+    if n < 64 and pdist is not None and squareform is not None:
+        distances = squareform(pdist(xyz))
+        p_adjustment = np.zeros_like(distances)
+        p_mask = has_p[:, np.newaxis] | has_p[np.newaxis, :]
+        p_adjustment[p_mask] = -4.0
+        contact = ((distances + p_adjustment) <= threshold).astype(np.uint8)
+        return contact, n
 
-    p_adjustment = np.zeros_like(distances)
-    p_mask = has_p[:, np.newaxis] | has_p[np.newaxis, :]
-    p_adjustment[p_mask] = -4.0
-    adjusted = distances + p_adjustment
+    contact = np.zeros((n, n), dtype=np.uint8)
+    np.fill_diagonal(contact, 1)
 
-    contact = (adjusted <= threshold).astype(np.uint8)
+    valid_idx = np.flatnonzero(np.isfinite(xyz).all(axis=1))
+    if valid_idx.size >= 2:
+        v_xyz = xyz[valid_idx]
+        v_has_p = has_p[valid_idx]
+        any_p = bool(v_has_p.any())
+        max_r = float(threshold) + (4.0 if any_p else 0.0)
+        if cKDTree is not None:
+            tree = cKDTree(v_xyz)
+            pairs = tree.query_pairs(r=max_r + 1e-6, output_type='ndarray')
+            if pairs.shape[0] > 0:
+                pi = pairs[:, 0]
+                pj = pairs[:, 1]
+                diff = v_xyz[pi] - v_xyz[pj]
+                dist = np.sqrt(np.einsum('ij,ij->i', diff, diff))
+                if any_p:
+                    p_adj = np.where(v_has_p[pi] | v_has_p[pj], -4.0, 0.0)
+                    keep = (dist + p_adj) <= threshold
+                else:
+                    keep = dist <= threshold
+                if keep.any():
+                    oi = valid_idx[pi[keep]]
+                    oj = valid_idx[pj[keep]]
+                    contact[oi, oj] = 1
+                    contact[oj, oi] = 1
+        else:
+            # Pure-NumPy chunked Euclidean fallback when scipy is not installed
+            nv = v_xyz.shape[0]
+            chunk = 512
+            v_sq = np.einsum('ij,ij->i', v_xyz, v_xyz)
+            for s0 in range(0, nv, chunk):
+                s1 = min(nv, s0 + chunk)
+                d2 = np.maximum(0.0, v_sq[s0:s1, None] + v_sq[None, :] - 2.0 * (v_xyz[s0:s1] @ v_xyz.T))
+                dist = np.sqrt(d2)
+                if any_p:
+                    p_adj = np.where(v_has_p[s0:s1, None] | v_has_p[None, :], -4.0, 0.0)
+                    mask = (dist + p_adj) <= threshold
+                else:
+                    mask = dist <= threshold
+                ri_l, rj_l = np.nonzero(mask)
+                if ri_l.size > 0:
+                    oi = valid_idx[s0 + ri_l]
+                    oj = valid_idx[rj_l]
+                    contact[oi, oj] = 1
+
     return contact, n
 
 
@@ -1991,14 +2449,14 @@ def calc_ipsae(pae, si, ei, sj, ej, pae_cutoff):
         d0 = np.maximum(1.0, 1.24 * (np.maximum(good_counts[has_good], 27) - 15) ** (1.0 / 3.0) - 1.8)
         d0sq = d0 * d0
         # For each residue with good contacts, compute mean TM-score
-        block_good = block[has_good]
+        block_good = block[has_good].astype(np.float64, copy=False)
         mask_good = mask[has_good]
         tm_vals = np.where(mask_good, 1.0 / (1.0 + (block_good ** 2) / d0sq[:, None]), 0.0)
         scores = tm_vals.sum(axis=1) / good_counts[has_good]
         return float(scores.max())
 
-    block_ij = pae[si:ei, sj:ej].astype(np.float64)
-    block_ji = pae[sj:ej, si:ei].astype(np.float64)
+    block_ij = pae[si:ei, sj:ej]
+    block_ji = pae[sj:ej, si:ei]
     return max(_ipsae_one_direction(block_ij), _ipsae_one_direction(block_ji))
 
 
@@ -2078,9 +2536,10 @@ def calc_actifptm(pae, contact, n_use, si, ei, sj, ej):
         has_contact = weight_sums > 0
         if not has_contact.any():
             return 0.0
-        pae_block = pae[r_start:ri_end, s_start:si_end].astype(np.float64)
-        tm_vals = np.where(contact_block, 1.0 / (1.0 + (pae_block ** 2) / d0sq), 0.0)
-        scores = tm_vals[has_contact].sum(axis=1) / weight_sums[has_contact]
+        c_sub = contact_block[has_contact]
+        pae_sub = pae[r_start:ri_end, s_start:si_end][has_contact].astype(np.float64, copy=False)
+        tm_vals = np.where(c_sub, 1.0 / (1.0 + (pae_sub ** 2) / d0sq), 0.0)
+        scores = tm_vals.sum(axis=1) / weight_sums[has_contact]
         return float(scores.max())
 
     return max(_actifptm_one_direction(si, ei, sj, ej),
@@ -2102,26 +2561,31 @@ def _avg_bfactor(res_set, chain, bfactors):
 
 
 def analyze_single_model(struct_text, pae_matrix, scores, fmt, platform,
-                         pae_path, read_fn, pae_cutoff=12, cb_cutoff=8):
+                         pae_path, read_fn, pae_cutoff=12, cb_cutoff=8,
+                         collect_2d=False, parsed_pae_data=None):
     """Compute LIS metrics for one model.
 
     Returns list of dicts (one per symmetrized chain pair), each containing
     all fields needed for one CSV row.
     """
-    # Get chain info from structure
-    chain_info = get_chains_from_structure(struct_text, fmt)
+    # Single-pass structure parse: chain info, Cb coords, Ca coords, and B-factors
+    chain_info, coords, ca_coords, bfs = _parse_structure_all(struct_text, fmt)
 
     # For AF3, try to get chain IDs from full_data JSON (token_chain_ids)
     chain_ids = None
     if platform in ('alphafold3', 'openfold3') and pae_path:
-        pae_content = read_fn(pae_path)
-        if isinstance(pae_content, str):
-            try:
-                fd = json.loads(pae_content)
-                if 'token_chain_ids' in fd:
-                    chain_ids = fd['token_chain_ids']
-            except json.JSONDecodeError:
-                pass
+        if isinstance(parsed_pae_data, dict):
+            if 'token_chain_ids' in parsed_pae_data:
+                chain_ids = parsed_pae_data['token_chain_ids']
+        else:
+            pae_content = read_fn(pae_path)
+            if isinstance(pae_content, str):
+                try:
+                    fd = _fast_json_loads(_strip_unused_json_arrays(pae_content))
+                    if isinstance(fd, dict) and 'token_chain_ids' in fd:
+                        chain_ids = fd['token_chain_ids']
+                except Exception:
+                    pass
 
     # Build chain boundaries
     if chain_ids:
@@ -2150,26 +2614,12 @@ def analyze_single_model(struct_text, pae_matrix, scores, fmt, platform,
     cum_sum = np.cumsum(sizes)
     starts = np.concatenate(([0], cum_sum[:-1]))
 
-    # Build transformed confidence map (asymmetric PAE, per-direction)
-    transformed = transform_pae_matrix(pae[:n_total, :n_total], pae_cutoff)
-
-    # Contact map + distance matrix
-    coords = parse_structure_coords(struct_text, fmt)
+    # Contact maps via O(N) cKDTree (Cb for cLIS/pDockQ, hardcoded 8A CA for pDockQ2)
     contact, n_coords = compute_contact_map(coords, cb_cutoff)
     n_use = min(n_total, n_coords)
 
-    # pDockQ2's own interface: CA-CA, hardcoded 8A regardless of --cb-cutoff -- its fitted logistic
-    # constants are only valid for the exact interface definition they were calibrated against.
-    ca_coords = parse_structure_ca_coords(struct_text, fmt)
     ca_contact, n_ca = compute_contact_map(ca_coords, 8)
     n_use_ca = min(n_total, n_ca)
-
-    # Distance matrix for ipSAE (15Å cutoff)
-    dist_matrix = None
-    if len(coords) > 0:
-        xyz = np.array([[c['x'], c['y'], c['z']] for c in coords])
-        from scipy.spatial.distance import cdist
-        dist_matrix = cdist(xyz, xyz)
 
     # ipTM
     iptm_matrix = scores.get('chainPairIptm')
@@ -2184,252 +2634,193 @@ def analyze_single_model(struct_text, pae_matrix, scores, fmt, platform,
         chain_starts = list(starts)
         iptm_matrix = calc_pae_chain_pair_iptm(pae[:n_total, :n_total], chain_starts, chain_ends)
 
-    # B-factors for LIpLDDT
-    bfs = parse_bfactors_per_residue(struct_text, fmt)
-    chain_plddt = compute_chain_plddt(struct_text, fmt)
+    # B-factors for LIpLDDT (already parsed in single pass above)
+    chain_plddt = compute_chain_plddt(struct_text, fmt, bfs=bfs)
+    chain_plddt_arrs = [
+        np.array([bfs.get(f'{chain_names[ci]}:{p+1}', np.nan) for p in range(sizes[ci])], dtype=np.float64)
+        for ci in range(len(chain_names))
+    ]
 
-    # Per chain pair metrics (asymmetric: both (i,j) and (j,i))
+    def _lookup_iptm(ci_idx, cj_idx):
+        val = global_iptm
+        if iptm_matrix is not None:
+            try:
+                if isinstance(iptm_matrix, dict):
+                    k = f'({chain_names[ci_idx]}, {chain_names[cj_idx]})'
+                    if k in iptm_matrix:
+                        val = float(iptm_matrix[k])
+                elif isinstance(iptm_matrix, (list, np.ndarray)):
+                    if ci_idx < len(iptm_matrix) and cj_idx < len(iptm_matrix[ci_idx]):
+                        v = iptm_matrix[ci_idx][cj_idx]
+                        if v is not None:
+                            val = float(v)
+            except (KeyError, IndexError, TypeError):
+                pass
+        return val
+
+    # Compute each unordered chain pair (i < j) once for both directions (i->j and j->i),
+    # avoiding allocating an N*N float64 transformed PAE matrix or duplicating masks/contacts.
     nc = len(chain_names)
-    pairs = {}
+    symmetric = {}
+    seen = set()
+    pae_cutoff_f = float(pae_cutoff)
 
     for i in range(nc):
-        for j in range(nc):
-            if i == j:
+        ci = chain_names[i]
+        si, ei = int(starts[i]), int(min(cum_sum[i], n_total))
+        for j in range(i + 1, nc):
+            cj = chain_names[j]
+            canon = f'{ci},{cj}' if ci <= cj else f'{cj},{ci}'
+            if canon in seen:
                 continue
-            si, ei = int(starts[i]), int(min(cum_sum[i], n_total))
+            seen.add(canon)
+
             sj, ej = int(starts[j]), int(min(cum_sum[j], n_total))
 
-            # Vectorized LIS/cLIS computation (transformed is asymmetric per-direction)
-            t_block = transformed[si:ei, sj:ej]
-            # Confident cells are PAE <= cutoff. A cell exactly at the cutoff scores 0 but still counts,
-            # so the mask comes from the PAE itself, not from transformed > 0.
-            t_pos = pae[si:ei, sj:ej] <= pae_cutoff
+            # Asymmetric PAE slices and confident masks (PAE <= cutoff)
+            pae_ij = pae[si:ei, sj:ej]
+            pae_ji = pae[sj:ej, si:ei]
+            pos_ij = pae_ij <= pae_cutoff
+            pos_ji = pae_ji <= pae_cutoff
 
-            lis_sum = float(t_block[t_pos].sum())
-            lis_count_avg = int(t_pos.sum())
+            lis_count_ab = int(pos_ij.sum())
+            lis_count_ba = int(pos_ji.sum())
+            lis_val_ij = float((1.0 - pae_ij[pos_ij].astype(np.float64) / pae_cutoff_f).sum()) / lis_count_ab if lis_count_ab > 0 else 0.0
+            lis_val_ji = float((1.0 - pae_ji[pos_ji].astype(np.float64) / pae_cutoff_f).sum()) / lis_count_ba if lis_count_ba > 0 else 0.0
 
             # LIR: cell-based union — a residue is in LIR if either direction is confident
-            # on any of its cells (paired across the block's row/col).
-            either_pos = t_pos | (pae[sj:ej, si:ei].T <= pae_cutoff)
+            either_pos = pos_ij | pos_ji.T
             lir_i = set(np.where(either_pos.any(axis=1))[0] + 1)
             lir_j = set(np.where(either_pos.any(axis=0))[0] + 1)
 
-            # Contact-weighted (cLIS)
+            # Contact-weighted (cLIS) + pure geometric pDockQ interface
             c_ei = min(ei, n_use)
             c_ej = min(ej, n_use)
-            c_si = si
-            c_sj = sj
-            # pDockQ2's own CA-based clip range, independent of the Cb-based one above.
             ca_ei = min(ei, n_use_ca)
             ca_ej = min(ej, n_use_ca)
-            if c_ei > c_si and c_ej > c_sj:
-                contact_block = contact[c_si:c_ei, c_sj:c_ej].astype(bool)
-                t_contact = t_block[:c_ei-c_si, :c_ej-c_sj]
-                ct_pos = t_pos[:c_ei-c_si, :c_ej-c_sj] & contact_block
-                clis_sum = float(t_contact[ct_pos].sum())
-                clis_count_avg = int(ct_pos.sum())
-                # cLIR: cell-based union + contact
-                either_contact = either_pos[:c_ei-c_si, :c_ej-c_sj] & contact_block
+            if c_ei > si and c_ej > sj:
+                dr = c_ei - si
+                dc = c_ej - sj
+                contact_block = contact[si:c_ei, sj:c_ej].astype(bool)
+                pae_ij_c = pae_ij[:dr, :dc]
+                pae_ji_c = pae_ji[:dc, :dr]
+                ct_pos_ij = pos_ij[:dr, :dc] & contact_block
+                ct_pos_ji = pos_ji[:dc, :dr] & contact_block.T
+                clis_count_ab = int(ct_pos_ij.sum())
+                clis_count_ba = int(ct_pos_ji.sum())
+                clis_val_ij = float((1.0 - pae_ij_c[ct_pos_ij].astype(np.float64) / pae_cutoff_f).sum()) / clis_count_ab if clis_count_ab > 0 else 0.0
+                clis_val_ji = float((1.0 - pae_ji_c[ct_pos_ji].astype(np.float64) / pae_cutoff_f).sum()) / clis_count_ba if clis_count_ba > 0 else 0.0
+
+                either_contact = either_pos[:dr, :dc] & contact_block
                 clir_i = set(np.where(either_contact.any(axis=1))[0] + 1)
                 clir_j = set(np.where(either_contact.any(axis=0))[0] + 1)
-                # Faithful original pDockQ (Bryant et al. 2022): pure geometric interface (Cb<8A,
-                # NO PAE at all) -- deliberately independent of this file's own PAE-gated LIR/cLIR.
                 geom_if_i = set(np.where(contact_block.any(axis=1))[0] + 1)
                 geom_if_j = set(np.where(contact_block.any(axis=0))[0] + 1)
-                # pDockQ's own N: count of contact PAIRS (cells), matching contacts.shape[0] in the
-                # reference implementation -- NOT len(geom_if_i)+len(geom_if_j) (residue count).
                 geom_n_contacts = int(contact_block.sum())
+
+                plddt_i_c = chain_plddt_arrs[i][:dr]
+                plddt_j_c = chain_plddt_arrs[j][:dc]
+                lipdockq2_i = calc_pdockq2_chain(pae_ij_c, either_contact, plddt_i_c)
+                lipdockq2_j = calc_pdockq2_chain(pae_ji_c, either_contact.T, plddt_j_c)
+                lipdockq_n = int(either_contact.sum())
+                if collect_2d and lipdockq_n > 0:
+                    _r2d, _c2d_col = np.nonzero(either_contact)
+                    _cut32 = np.float32(max(1e-6, pae_cutoff_f))
+                    _p_ij32 = pae_ij_c[_r2d, _c2d_col].astype(np.float32)
+                    _p_ji32 = pae_ji_c[_c2d_col, _r2d].astype(np.float32)
+                    _clis_ij_q = np.clip(np.rint(np.float32(255.0) * np.clip((_cut32 - _p_ij32) / _cut32, np.float32(0.0), np.float32(1.0))), 0, 255).astype(np.uint8)
+                    _clis_ji_q = np.clip(np.rint(np.float32(255.0) * np.clip((_cut32 - _p_ji32) / _cut32, np.float32(0.0), np.float32(1.0))), 0, 255).astype(np.uint8)
+                    _pi_q = np.clip(np.rint(np.nan_to_num(plddt_i_c[_r2d], nan=0.0)), 0, 100).astype(np.uint8)
+                    _pj_q = np.clip(np.rint(np.nan_to_num(plddt_j_c[_c2d_col], nan=0.0)), 0, 100).astype(np.uint8)
+                    c2d_payload = (
+                        (_r2d + 1).astype(np.uint16),
+                        (_c2d_col + 1).astype(np.uint16),
+                        _clis_ij_q,
+                        _clis_ji_q,
+                        _pi_q,
+                        _pj_q,
+                    )
+                else:
+                    c2d_payload = None
             else:
-                clis_sum = 0.0
-                clis_count_avg = 0
+                clis_count_ab = 0
+                clis_count_ba = 0
+                clis_val_ij = 0.0
+                clis_val_ji = 0.0
                 clir_i = set()
                 clir_j = set()
                 geom_if_i = set()
                 geom_if_j = set()
                 geom_n_contacts = 0
+                lipdockq2_i = None
+                lipdockq2_j = None
+                lipdockq_n = 0
+                c2d_payload = None
 
-            # LIA counts (asymmetric PAE <= cutoff)
-            pae_ij = pae[si:ei, sj:ej]
-            pae_ji = pae[sj:ej, si:ei]
-            lis_count_ab = int((pae_ij <= pae_cutoff).sum())
-            lis_count_ba = int((pae_ji <= pae_cutoff).sum())
-
-            if c_ei > c_si and c_ej > c_sj:
-                pae_ij_c = pae_ij[:c_ei-c_si, :c_ej-c_sj]
-                pae_ji_c = pae_ji[:c_ej-c_sj, :c_ei-c_si]
-                clis_count_ab = int(((pae_ij_c <= pae_cutoff) & contact_block).sum())
-                clis_count_ba = int(((pae_ji_c <= pae_cutoff) & contact_block.T).sum())
-            else:
-                clis_count_ab = 0
-                clis_count_ba = 0
-
-            # pDockQ2 -- own CA-based interface (see ca_contact above), decoupled from the Cb-based
-            # cLIS/cLIR block: --cb-cutoff must never change which contacts feed pDockQ2's fitted constants.
+            # pDockQ2 -- own CA-based interface (hardcoded 8A)
             if ca_ei > si and ca_ej > sj:
                 ca_block = ca_contact[si:ca_ei, sj:ca_ej].astype(bool)
-                pae_ij_ca = pae_ij[:ca_ei-si, :ca_ej-sj]
-                pae_ji_ca = pae_ji[:ca_ej-sj, :ca_ei-si]
-                plddt_i_arr = np.array([bfs.get(f'{chain_names[i]}:{p+1}', np.nan) for p in range(ca_ei-si)])
-                plddt_j_arr = np.array([bfs.get(f'{chain_names[j]}:{p+1}', np.nan) for p in range(ca_ej-sj)])
+                pae_ij_ca = pae_ij[:ca_ei - si, :ca_ej - sj]
+                pae_ji_ca = pae_ji[:ca_ej - sj, :ca_ei - si]
+                plddt_i_arr = chain_plddt_arrs[i][:ca_ei - si]
+                plddt_j_arr = chain_plddt_arrs[j][:ca_ej - sj]
                 pdockq2_i = calc_pdockq2_chain(pae_ij_ca, ca_block, plddt_i_arr)
                 pdockq2_j = calc_pdockq2_chain(pae_ji_ca, ca_block.T, plddt_j_arr)
             else:
                 pdockq2_i = None
                 pdockq2_j = None
 
-            # LIpDockQ2: pDockQ2's continuous PAE-decay-weighted pLDDT, but applied over exactly the
-            # same (row,col) cells that define THIS file's own cLIR (PAE-cutoff AND physically-
-            # contacting -- either_contact above) instead of pDockQ2's own independent CA-8A interface.
-            # Reuses either_contact directly rather than rebuilding a mask from clir_i/clir_j, since a
-            # row x col outer product of those two sets would admit (row,col) pairs that individually
-            # never had a confident contact -- only qualified via a *different* partner in the union.
-            if c_ei > c_si and c_ej > c_sj:
-                plddt_i_c = np.array([bfs.get(f'{chain_names[i]}:{p+1}', np.nan) for p in range(c_ei-c_si)])
-                plddt_j_c = np.array([bfs.get(f'{chain_names[j]}:{p+1}', np.nan) for p in range(c_ej-c_sj)])
-                lipdockq2_i = calc_pdockq2_chain(pae_ij_c, either_contact, plddt_i_c)
-                lipdockq2_j = calc_pdockq2_chain(pae_ji_c, either_contact.T, plddt_j_c)
-                # LIpDockQ's own N: count of cLIR-qualifying pairs (either_contact cells), counted
-                # once each -- NOT cLIA, which sums both PAE directions and so double-counts a cell
-                # confident in both, putting it on a different scale than pDockQ's own pair count.
-                lipdockq_n = int(either_contact.sum())
-            else:
-                lipdockq2_i = None
-                lipdockq2_j = None
-                lipdockq_n = 0
-
-            lis_val = lis_sum / lis_count_avg if lis_count_avg > 0 else 0.0
-            clis_val = clis_sum / clis_count_avg if clis_count_avg > 0 else 0.0
-            ilis_val = math.sqrt(lis_val * clis_val)
-
-            iptm_val = global_iptm
-            if iptm_matrix is not None:
-                try:
-                    if isinstance(iptm_matrix, dict):
-                        # OpenFold3 format: {'(A, B)': 0.235}
-                        key = f'({chain_names[i]}, {chain_names[j]})'
-                        if key in iptm_matrix:
-                            iptm_val = float(iptm_matrix[key])
-                    elif isinstance(iptm_matrix, (list, np.ndarray)):
-                        if i < len(iptm_matrix) and j < len(iptm_matrix[i]):
-                            v = iptm_matrix[i][j]
-                            if v is not None:
-                                iptm_val = float(v)
-                except (KeyError, IndexError, TypeError):
-                    pass
-
             try:
                 ipsae = calc_ipsae(pae, si, min(ei, pae.shape[0]),
-                                    sj, min(ej, pae.shape[1]), 10)
+                                   sj, min(ej, pae.shape[1]), 10)
             except Exception:
                 ipsae = 0.0
 
             try:
                 actifptm = calc_actifptm(pae, contact, n_use, si, min(ei, pae.shape[0]),
-                                          sj, min(ej, pae.shape[1]))
+                                         sj, min(ej, pae.shape[1]))
             except Exception:
                 actifptm = 0.0
 
+            lis_sym = (lis_val_ij + lis_val_ji) / 2
+            clis_sym = (clis_val_ij + clis_val_ji) / 2
+            iptm_sym = (_lookup_iptm(i, j) + _lookup_iptm(j, i)) / 2
             lia_count = lis_count_ab + lis_count_ba
             clia_count = clis_count_ab + clis_count_ba
-            ilia_val = math.sqrt(lia_count * clia_count)
-            ilisa_val = ilis_val * ilia_val
 
-            liplddt_i = _avg_bfactor(lir_i, chain_names[i], bfs)
-            liplddt_j = _avg_bfactor(lir_j, chain_names[j], bfs)
-            cliplddt_i = _avg_bfactor(clir_i, chain_names[i], bfs)
-            cliplddt_j = _avg_bfactor(clir_j, chain_names[j], bfs)
-            geomplddt_i = _avg_bfactor(geom_if_i, chain_names[i], bfs)
-            geomplddt_j = _avg_bfactor(geom_if_j, chain_names[j], bfs)
-
-            key = f'{chain_names[i]},{chain_names[j]}'
-            pairs[key] = {
-                'ci': chain_names[i],
-                'cj': chain_names[j],
-                'LIS': lis_val,
-                'cLIS': clis_val,
-                'iLIS': ilis_val,
-                'iLIA': ilia_val,
-                'iLISA': ilisa_val,
-                'ipTM': iptm_val,
+            s = {
+                'ci': ci, 'cj': cj,
+                'LIS': lis_sym,
+                'cLIS': clis_sym,
+                'ipTM': iptm_sym,
                 'ipSAE': ipsae,
                 'actifpTM': actifptm,
                 'LIA': lia_count,
                 'cLIA': clia_count,
-                'LIpLDDT_i': liplddt_i,
-                'LIpLDDT_j': liplddt_j,
-                'cLIpLDDT_i': cliplddt_i,
-                'cLIpLDDT_j': cliplddt_j,
-                'pDockQ2_i': pdockq2_i,
-                'pDockQ2_j': pdockq2_j,
-                'LIpDockQ2_i': lipdockq2_i,
-                'LIpDockQ2_j': lipdockq2_j,
-                'geomIfI': geom_if_i,
-                'geomIfJ': geom_if_j,
-                'geomPLDDT_i': geomplddt_i,
-                'geomPLDDT_j': geomplddt_j,
+                'lenI': sizes[i], 'lenJ': sizes[j],
+                'lirI': lir_i, 'lirJ': lir_j,
+                'clirI': clir_i, 'clirJ': clir_j,
+                'LIpLDDT_i': _avg_bfactor(lir_i, ci, bfs),
+                'LIpLDDT_j': _avg_bfactor(lir_j, cj, bfs),
+                'cLIpLDDT_i': _avg_bfactor(clir_i, ci, bfs),
+                'cLIpLDDT_j': _avg_bfactor(clir_j, cj, bfs),
+                'pDockQ2_i': pdockq2_i, 'pDockQ2_j': pdockq2_j,
+                'LIpDockQ2_i': lipdockq2_i, 'LIpDockQ2_j': lipdockq2_j,
+                'geomIfI': geom_if_i, 'geomIfJ': geom_if_j,
+                'geomPLDDT_i': _avg_bfactor(geom_if_i, ci, bfs),
+                'geomPLDDT_j': _avg_bfactor(geom_if_j, cj, bfs),
                 'geomNContacts': geom_n_contacts,
                 'LIpDockQN': lipdockq_n,
-                'lirI': lir_i,
-                'lirJ': lir_j,
-                'clirI': clir_i,
-                'clirJ': clir_j,
-                'lenI': sizes[i],
-                'lenJ': sizes[j],
             }
-
-    # Symmetrize: combine (i,j) and (j,i) into one entry
-    symmetric = {}
-    seen = set()
-    for key, val in pairs.items():
-        ci, cj = key.split(',')
-        canon = ','.join(sorted([ci, cj]))
-        if canon in seen:
-            continue
-        seen.add(canon)
-
-        rev_key = f'{cj},{ci}'
-        if rev_key in pairs:
-            rv = pairs[rev_key]
-            s = {
-                'ci': ci, 'cj': cj,
-                'LIS': (val['LIS'] + rv['LIS']) / 2,
-                'cLIS': (val['cLIS'] + rv['cLIS']) / 2,
-                'ipTM': (val['ipTM'] + rv['ipTM']) / 2,
-                'ipSAE': max(val['ipSAE'], rv['ipSAE']),
-                'actifpTM': max(val['actifpTM'], rv['actifpTM']),
-                # val['LIA'] already covers both AB and BA directions, so no extra sum
-                'LIA': val['LIA'],
-                'cLIA': val['cLIA'],
-                'lenI': val['lenI'], 'lenJ': val['lenJ'],
-                # chain-preserved cell-based union — every LIR_A residue has a paired LIR_B
-                'lirI': val['lirI'] | rv['lirJ'],
-                'lirJ': val['lirJ'] | rv['lirI'],
-                'clirI': val['clirI'] | rv['clirJ'],
-                'clirJ': val['clirJ'] | rv['clirI'],
-                'LIpLDDT_i': val['LIpLDDT_i'], 'LIpLDDT_j': rv['LIpLDDT_i'],
-                'cLIpLDDT_i': val['cLIpLDDT_i'], 'cLIpLDDT_j': rv['cLIpLDDT_i'],
-                'pDockQ2_i': val['pDockQ2_i'], 'pDockQ2_j': rv['pDockQ2_i'],
-                'LIpDockQ2_i': val['LIpDockQ2_i'], 'LIpDockQ2_j': rv['LIpDockQ2_i'],
-                'geomIfI': val['geomIfI'] | rv['geomIfJ'], 'geomIfJ': val['geomIfJ'] | rv['geomIfI'],
-                'geomPLDDT_i': val['geomPLDDT_i'], 'geomPLDDT_j': rv['geomPLDDT_i'],
-                # Built from the same symmetric Cb-distance / either_contact matrix regardless of
-                # direction (val's contact_block/either_contact is rv's own, transposed), so these
-                # pair counts are already identical either way -- no averaging/union needed.
-                'geomNContacts': val['geomNContacts'],
-                'LIpDockQN': val['LIpDockQN'],
-            }
+            if collect_2d:
+                s['_c2d'] = c2d_payload
             s['iLIS'] = math.sqrt(s['LIS'] * s['cLIS'])
             s['iLIA'] = math.sqrt(s['LIA'] * s['cLIA'])
             s['iLISA'] = s['iLIS'] * s['iLIA']
             symmetric[f'{ci}-{cj}'] = s
-        else:
-            val_copy = dict(val)
-            val_copy['iLIS'] = math.sqrt(val['LIS'] * val['cLIS'])
-            val_copy['iLIA'] = math.sqrt(val['LIA'] * val['cLIA'])
-            val_copy['iLISA'] = val_copy['iLIS'] * val_copy['iLIA']
-            symmetric[f'{ci}-{cj}'] = val_copy
 
     # Build result list with per-chain pLDDT from structure
+    chain_seqs = _extract_chain_seqs(coords, chain_info) if collect_2d else None
     results = []
     for key, v in sorted(symmetric.items()):
         plddt_i = chain_plddt.get(v['ci'])
@@ -2439,12 +2830,15 @@ def analyze_single_model(struct_text, pae_matrix, scores, fmt, platform,
         if plddt_j is None and 'pLDDT' in scores:
             plddt_j = scores['pLDDT']
 
-        results.append({
+        rec = {
             **v,
             'pLDDT_i': plddt_i,
             'pLDDT_j': plddt_j,
             'pTM': scores.get('pTM'),
-        })
+        }
+        if chain_seqs is not None:
+            rec['_c2d_seqs'] = chain_seqs
+        results.append(rec)
 
     return results
 
@@ -2714,7 +3108,507 @@ def _extract_alphapulldown_scalars(struct_path, model_label, read_fn):
     return out
 
 
-def _do_process(model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose=False, allow_pickle=False):
+# ============================================================================
+# Compact 1-aa 2D cLIR Contact Sidecar (L2D2: cLIS + pLDDT_i/j + 5-bit rank_mask)
+# ============================================================================
+
+try:
+    import zstandard as _zstd_mod
+    _L2D2_ZSTD_C = _zstd_mod.ZstdCompressor(level=6)
+    _L2D2_ZSTD_D = _zstd_mod.ZstdDecompressor()
+except Exception:
+    _L2D2_ZSTD_C = None
+    _L2D2_ZSTD_D = None
+
+_L2D2_MAGIC_ZSTD = b'L22S'  # L2D2 v2 (1-aa exact columnar-delta sym cLIS) + zstd (read-compat)
+_L2D2_MAGIC_ZLIB = b'L22Z'  # L2D2 v2 (1-aa exact columnar-delta sym cLIS) + zlib (read-compat)
+_L2D3_MAGIC_ZSTD = b'L23S'  # L2D3 v3 (1-aa exact columnar-delta bidir cLIS_ij + cLIS_ji) + zstd
+_L2D3_MAGIC_ZLIB = b'L23Z'  # L2D3 v3 (1-aa exact columnar-delta bidir cLIS_ij + cLIS_ji) + zlib
+
+# Exact 3-letter -> 1-letter mapping shared bit-for-bit with lis2d_rs
+_AA3_TO_1 = {
+    'ALA': 'A', 'CYS': 'C', 'ASP': 'D', 'GLU': 'E', 'PHE': 'F',
+    'GLY': 'G', 'HIS': 'H', 'ILE': 'I', 'LYS': 'K', 'LEU': 'L',
+    'MET': 'M', 'ASN': 'N', 'PRO': 'P', 'GLN': 'Q', 'ARG': 'R',
+    'SER': 'S', 'THR': 'T', 'VAL': 'V', 'TRP': 'W', 'TYR': 'Y',
+    'SEC': 'U', 'PYL': 'O',
+    # Common modified amino acids
+    'MSE': 'M', 'MHO': 'M', 'CXM': 'M', 'FME': 'M',
+    'SEP': 'S', 'SAC': 'S',
+    'TPO': 'T',
+    'PTR': 'Y', 'TYS': 'Y',
+    'HYP': 'P',
+    'CSO': 'C', 'CSD': 'C', 'CME': 'C', 'CSS': 'C', 'OCS': 'C', 'CSX': 'C', 'CSP': 'C', 'CAS': 'C',
+    'MLY': 'K', 'M3L': 'K', 'MLZ': 'K', 'ALY': 'K', 'KCX': 'K', 'LLP': 'K',
+    'PCA': 'E', 'CGU': 'E',
+    'NEP': 'H', 'HIC': 'H',
+}
+
+_NT_TO_1 = {
+    'DA': 'A', 'DT': 'T', 'DG': 'G', 'DC': 'C', 'DU': 'U',
+    'A': 'A', 'U': 'U', 'G': 'G', 'C': 'C', 'T': 'T',
+    'ADE': 'A', 'URA': 'U', 'GUA': 'G', 'CYT': 'C', 'THY': 'T',
+}
+
+
+def _l2d2_seq_hash(mol_type, seq):
+    """Deterministic 24-hex-char (96-bit) SHA-256 content hash matching lis2d_rs."""
+    return hashlib.sha256(f'{mol_type}:{seq}'.encode('utf-8')).hexdigest()[:24]
+
+
+def _extract_chain_seqs(coords, chain_info):
+    """Extract per-chain (mol_type, length, seq) aligned 1:1 with res_i/res_j coordinates."""
+    type_map = {}
+    if chain_info and chain_info.get('names') and chain_info.get('types'):
+        for cname, ctype in zip(chain_info['names'], chain_info['types']):
+            type_map[cname] = ctype
+    by_chain = OrderedDict()
+    for c in coords:
+        by_chain.setdefault(c['chain'], []).append(c.get('comp', 'UNK'))
+    out = {}
+    for ch, comps in by_chain.items():
+        mtype = type_map.get(ch, 'protein')
+        if mtype == 'protein':
+            seq = ''.join(_AA3_TO_1.get(comp, 'X') for comp in comps)
+            out[ch] = (mtype, len(seq), seq)
+        elif mtype in ('dna', 'rna'):
+            seq = ''.join(_NT_TO_1.get(comp, 'N') for comp in comps)
+            out[ch] = (mtype, len(seq), seq)
+        else:
+            seq = ','.join(comps)
+            out[ch] = (mtype, len(comps), seq)
+    return out
+
+
+def _l2d2_parse_rank_int(rank):
+    nums = re.findall(r'\d+', str(rank))
+    return int(nums[-1]) if nums else 1
+
+
+def pack_l2d2_1aa(rank_payloads):
+    """Merge multi-rank 1-aa cLIR payloads into a columnar-delta compressed L2D3 blob.
+
+    Each contact (res_i, res_j) stores:
+      - di (uint16): delta of sorted 1-based res_i
+      - dj (int16):  delta of res_j within same res_i (reset on new res_i)
+      - rank_mask (uint8): 5-bit mask across ranks (auto-handles 0-based AF3 and 1-based ColabFold)
+      - clis_ij_q (uint8): round(255 * mean((pae_cutoff - PAE_ij) / pae_cutoff))
+      - clis_ji_q (uint8): round(255 * mean((pae_cutoff - PAE_ji) / pae_cutoff))
+      - plddt_i (uint8):   mean pLDDT on chain i (0..100)
+      - plddt_j (uint8):   mean pLDDT on chain j (0..100)
+    Returns (blob_bytes, n_contacts).
+    """
+    parsed = [(_l2d2_parse_rank_int(rank), payload) for rank, payload in rank_payloads if payload is not None]
+    if not parsed:
+        return b'', 0
+    zero_based = any(r == 0 for r, _ in parsed)
+
+    agg = {}
+    for r_num, payload in parsed:
+        bit_idx = r_num if zero_based else (r_num - 1)
+        rbit = 1 << max(0, min(4, bit_idx))
+        if len(payload) == 6:
+            ri_arr, rj_arr, clis_ij_arr, clis_ji_arr, pi_arr, pj_arr = payload
+        else:
+            ri_arr, rj_arr, clis_ij_arr, pi_arr, pj_arr = payload
+            clis_ji_arr = clis_ij_arr
+        for ri, rj, cq_ij, cq_ji, pi, pj in zip(
+            ri_arr.tolist(), rj_arr.tolist(), clis_ij_arr.tolist(), clis_ji_arr.tolist(), pi_arr.tolist(), pj_arr.tolist()
+        ):
+            key = (ri, rj)
+            cur = agg.get(key)
+            if cur is None:
+                agg[key] = [rbit, cq_ij, cq_ji, pi, pj, 1]
+            else:
+                cur[0] |= rbit
+                cur[1] += cq_ij
+                cur[2] += cq_ji
+                cur[3] += pi
+                cur[4] += pj
+                cur[5] += 1
+
+    if not agg:
+        return b'', 0
+
+    keys = sorted(agg.keys())
+    n = len(keys)
+    ri_a = np.fromiter((k[0] for k in keys), dtype=np.uint16, count=n)
+    rj_a = np.fromiter((k[1] for k in keys), dtype=np.uint16, count=n)
+
+    di = np.empty(n, dtype=np.uint16)
+    di[0] = ri_a[0]
+    if n > 1:
+        di[1:] = ri_a[1:] - ri_a[:-1]
+
+    dj = np.empty(n, dtype=np.int16)
+    dj[0] = rj_a[0]
+    if n > 1:
+        same_i = (di[1:] == 0)
+        dj[1:] = np.where(same_i, rj_a[1:].astype(np.int32) - rj_a[:-1].astype(np.int32), rj_a[1:]).astype(np.int16)
+
+    rm = np.empty(n, dtype=np.uint8)
+    cq_ij = np.empty(n, dtype=np.uint8)
+    cq_ji = np.empty(n, dtype=np.uint8)
+    pi = np.empty(n, dtype=np.uint8)
+    pj = np.empty(n, dtype=np.uint8)
+    for idx, k in enumerate(keys):
+        rbit, cs_ij, cs_ji, pis, pjs, cnt = agg[k]
+        rm[idx] = rbit & 0x1F
+        cq_ij[idx] = min(255, max(0, (cs_ij + cnt // 2) // cnt))
+        cq_ji[idx] = min(255, max(0, (cs_ji + cnt // 2) // cnt))
+        pi[idx] = min(100, max(0, (pis + cnt // 2) // cnt))
+        pj[idx] = min(100, max(0, (pjs + cnt // 2) // cnt))
+
+    raw = di.tobytes() + dj.tobytes() + rm.tobytes() + cq_ij.tobytes() + cq_ji.tobytes() + pi.tobytes() + pj.tobytes()
+    header = int(n).to_bytes(4, 'little')
+    if _L2D2_ZSTD_C is not None:
+        return _L2D3_MAGIC_ZSTD + header + _L2D2_ZSTD_C.compress(raw), n
+    return _L2D3_MAGIC_ZLIB + header + zlib.compress(raw, level=6), n
+
+
+def unpack_l2d2_1aa(blob, pae_cutoff=12.0):
+    """Decode an L2D2 (L22Z/L22S) or L2D3 (L23Z/L23S, bidirectional) 1-aa binary blob."""
+    if not blob or len(blob) < 8:
+        empty_i = np.zeros(0, dtype=np.int32)
+        empty_f = np.zeros(0, dtype=np.float32)
+        return {
+            'res_i': empty_i, 'res_j': empty_i, 'rank_mask': empty_i, 'n_ranks': empty_i,
+            'clis': empty_f, 'clis_ij': empty_f, 'clis_ji': empty_f,
+            'pae': empty_f, 'pae_ij': empty_f, 'pae_ji': empty_f,
+            'plddt_i': empty_f, 'plddt_j': empty_f,
+        }
+    magic = blob[:4]
+    n = int.from_bytes(blob[4:8], 'little')
+    payload = blob[8:]
+    if magic in (_L2D2_MAGIC_ZSTD, _L2D3_MAGIC_ZSTD):
+        if _L2D2_ZSTD_D is None:
+            raise RuntimeError(f'Blob uses zstd ({magic!r}) but zstandard is not installed.')
+        raw = _L2D2_ZSTD_D.decompress(payload)
+    elif magic in (_L2D2_MAGIC_ZLIB, _L2D3_MAGIC_ZLIB):
+        raw = zlib.decompress(payload)
+    else:
+        raise ValueError(f'Unknown L2D2/L2D3 blob magic: {magic!r}')
+
+    is_bidir = magic in (_L2D3_MAGIC_ZSTD, _L2D3_MAGIC_ZLIB)
+    off = 0
+    di = np.frombuffer(raw, dtype=np.uint16, count=n, offset=off); off += 2 * n
+    dj = np.frombuffer(raw, dtype=np.int16, count=n, offset=off); off += 2 * n
+    rm = np.frombuffer(raw, dtype=np.uint8, count=n, offset=off); off += n
+    if is_bidir:
+        cq_ij = np.frombuffer(raw, dtype=np.uint8, count=n, offset=off); off += n
+        cq_ji = np.frombuffer(raw, dtype=np.uint8, count=n, offset=off); off += n
+    else:
+        cq_ij = np.frombuffer(raw, dtype=np.uint8, count=n, offset=off); off += n
+        cq_ji = cq_ij
+    pi = np.frombuffer(raw, dtype=np.uint8, count=n, offset=off); off += n
+    pj = np.frombuffer(raw, dtype=np.uint8, count=n, offset=off)
+
+    res_i = np.cumsum(di.astype(np.int32))
+    res_j = np.empty(n, dtype=np.int32)
+    cur_j = 0
+    for idx in range(n):
+        if idx == 0 or di[idx] != 0:
+            cur_j = int(dj[idx])
+        else:
+            cur_j += int(dj[idx])
+        res_j[idx] = cur_j
+
+    rm_i = rm.astype(np.int32)
+    n_ranks = (
+        ((rm_i >> 0) & 1) + ((rm_i >> 1) & 1) + ((rm_i >> 2) & 1)
+        + ((rm_i >> 3) & 1) + ((rm_i >> 4) & 1)
+    )
+    clis_ij = cq_ij.astype(np.float32) / 255.0
+    clis_ji = cq_ji.astype(np.float32) / 255.0
+    clis = 0.5 * (clis_ij + clis_ji)
+    pae_ij = float(pae_cutoff) * (1.0 - clis_ij)
+    pae_ji = float(pae_cutoff) * (1.0 - clis_ji)
+    pae = 0.5 * (pae_ij + pae_ji)
+    return {
+        'res_i': res_i, 'res_j': res_j, 'rank_mask': rm_i, 'n_ranks': n_ranks,
+        'clis': clis, 'clis_ij': clis_ij, 'clis_ji': clis_ji,
+        'pae': pae, 'pae_ij': pae_ij, 'pae_ji': pae_ji,
+        'plddt_i': pi.astype(np.float32), 'plddt_j': pj.astype(np.float32),
+    }
+
+
+class _L2D2StreamingWriter:
+    """Constant-RAM streaming SQLite WITHOUT ROWID writer for 1M–100M pair 2D sidecars.
+
+    Tracks expected ranks per job_name; as soon as all ranks of a job finish, packs its
+    1-aa 2D cLIS blobs, writes in 500-row transactions, and frees the job from RAM.
+    """
+
+    def __init__(self, sidecar_path, expected_ranks_by_job, pae_cutoff, cb_cutoff, min_ilis_2d=0.0, flush_every=500):
+        self.sidecar_path = sidecar_path
+        self.expected_ranks = dict(expected_ranks_by_job)
+        self.seen_ranks = defaultdict(int)
+        self.by_job = {}  # job_name -> {(ci, cj): {'len_i', 'len_j', 'best_ilis', 'ranks'}}
+        self.job_seqs = {}  # job_name -> {chain: (mol_type, len, seq)}
+        self.min_ilis_2d = float(min_ilis_2d)
+        self.flush_every = int(flush_every)
+        self.pending_rows = []
+        self.pending_seqs = {}       # seq_hash -> (mol_type, len, seq)
+        self.pending_job_chains = [] # (job_name, chain, seq_hash)
+        self.total_written = 0
+        self.total_seqs = 0
+
+        os.makedirs(os.path.dirname(os.path.abspath(sidecar_path)), exist_ok=True)
+        self.conn = sqlite3.connect(sidecar_path)
+        # Use DELETE journal mode (NOT WAL): WAL requires mmap shared-memory locks unsafe on HPC NFS (/n/groups, /home)
+        self.conn.execute('PRAGMA journal_mode=DELETE;')
+        self.conn.execute('PRAGMA synchronous=NORMAL;')
+        self.pae_cutoff = float(pae_cutoff)
+        self.conn.execute('CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;')
+        self.conn.execute(
+            'CREATE TABLE IF NOT EXISTS contacts_2d ('
+            'job_name TEXT NOT NULL, chain_i TEXT NOT NULL, chain_j TEXT NOT NULL, '
+            'len_i INTEGER NOT NULL, len_j INTEGER NOT NULL, best_ilis REAL NOT NULL, '
+            'n_contacts INTEGER NOT NULL, blob BLOB NOT NULL, '
+            'PRIMARY KEY (job_name, chain_i, chain_j)) WITHOUT ROWID;'
+        )
+        self.conn.execute(
+            'CREATE TABLE IF NOT EXISTS sequences ('
+            'seq_hash TEXT PRIMARY KEY, mol_type TEXT NOT NULL, '
+            'len INTEGER NOT NULL, seq TEXT NOT NULL) WITHOUT ROWID;'
+        )
+        self.conn.execute(
+            'CREATE TABLE IF NOT EXISTS job_chains ('
+            'job_name TEXT NOT NULL, chain TEXT NOT NULL, seq_hash TEXT NOT NULL, '
+            'PRIMARY KEY (job_name, chain)) WITHOUT ROWID;'
+        )
+        self.conn.executemany(
+            'INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)',
+            [
+                ('format', 'L2D3_1aa_cLIS_bidir_columnar_delta'),
+                ('has_sequences', '1'),
+                ('pae_cutoff', str(pae_cutoff)),
+                ('cb_cutoff', str(cb_cutoff)),
+                ('min_ilis_2d', str(min_ilis_2d)),
+            ],
+        )
+        self.conn.commit()
+
+    def add_model(self, job_name, rank, c2d_items):
+        pair_items = c2d_items
+        chain_seqs = None
+        if isinstance(c2d_items, tuple) and len(c2d_items) == 2:
+            pair_items, chain_seqs = c2d_items
+        if chain_seqs and job_name not in self.job_seqs:
+            self.job_seqs[job_name] = chain_seqs
+        if pair_items:
+            jdict = self.by_job.setdefault(job_name, {})
+            for ci, cj, li, lj, ilis_v, payload in pair_items:
+                key = (ci, cj)
+                rec = jdict.get(key)
+                if rec is None:
+                    jdict[key] = {'len_i': li, 'len_j': lj, 'best_ilis': float(ilis_v), 'ranks': [(rank, payload)]}
+                else:
+                    if float(ilis_v) > rec['best_ilis']:
+                        rec['best_ilis'] = float(ilis_v)
+                    rec['ranks'].append((rank, payload))
+        self.seen_ranks[job_name] += 1
+        if self.seen_ranks[job_name] >= self.expected_ranks.get(job_name, 1):
+            self._finalize_job(job_name)
+
+    def _finalize_job(self, job_name):
+        jdict = self.by_job.pop(job_name, None)
+        jseqs = self.job_seqs.pop(job_name, None)
+        self.seen_ranks.pop(job_name, None)
+        self.expected_ranks.pop(job_name, None)
+        if not jdict:
+            return
+        added = 0
+        for (ci, cj), rec in jdict.items():
+            if rec['best_ilis'] < self.min_ilis_2d:
+                continue
+            blob, n_c = pack_l2d2_1aa(rec['ranks'])
+            if n_c > 0:
+                self.pending_rows.append(
+                    (job_name, ci, cj, rec['len_i'], rec['len_j'], rec['best_ilis'], n_c, blob)
+                )
+                added += 1
+        if added > 0 and jseqs:
+            for ch, (mtype, slen, seq) in jseqs.items():
+                sh = _l2d2_seq_hash(mtype, seq)
+                if sh not in self.pending_seqs:
+                    self.pending_seqs[sh] = (mtype, int(slen), seq)
+                self.pending_job_chains.append((job_name, ch, sh))
+        if len(self.pending_rows) >= self.flush_every:
+            self._commit_pending()
+
+    def _commit_pending(self):
+        if not self.pending_rows and not self.pending_seqs and not self.pending_job_chains:
+            return
+        if self.pending_rows:
+            merged_rows = []
+            for row in self.pending_rows:
+                jname, ci, cj, li, lj, best_ilis, n_c, blob = row
+                ex = self.conn.execute(
+                    'SELECT best_ilis, blob FROM contacts_2d WHERE job_name=? AND chain_i=? AND chain_j=?',
+                    (jname, ci, cj),
+                ).fetchone()
+                if ex is not None:
+                    ex_ilis, ex_blob = ex
+                    best_ilis = max(float(best_ilis), float(ex_ilis))
+                    blob, n_c = _merge_two_l2d2_blobs(ex_blob, blob, pae_cutoff=self.pae_cutoff)
+                merged_rows.append((jname, ci, cj, li, lj, best_ilis, n_c, blob))
+            self.conn.executemany(
+                'INSERT OR REPLACE INTO contacts_2d '
+                '(job_name, chain_i, chain_j, len_i, len_j, best_ilis, n_contacts, blob) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                merged_rows,
+            )
+            self.total_written += len(merged_rows)
+            self.pending_rows.clear()
+        if self.pending_seqs:
+            self.conn.executemany(
+                'INSERT OR IGNORE INTO sequences (seq_hash, mol_type, len, seq) VALUES (?, ?, ?, ?)',
+                [(sh, mt, sl, s) for sh, (mt, sl, s) in self.pending_seqs.items()],
+            )
+            self.pending_seqs.clear()
+        if self.pending_job_chains:
+            self.conn.executemany(
+                'INSERT OR REPLACE INTO job_chains (job_name, chain, seq_hash) VALUES (?, ?, ?)',
+                self.pending_job_chains,
+            )
+            self.pending_job_chains.clear()
+        self.conn.commit()
+
+    def close(self):
+        for jname in list(self.by_job.keys()):
+            self._finalize_job(jname)
+        self._commit_pending()
+        self.total_seqs = int(self.conn.execute('SELECT COUNT(*) FROM sequences;').fetchone()[0])
+        self.conn.close()
+        return self.total_written
+
+
+def _merge_two_l2d2_blobs(blob_a, blob_b, pae_cutoff=12.0):
+    """Losslessly union two L2D2/L2D3 blobs for incremental resume across ranks (emits L2D3)."""
+    da = unpack_l2d2_1aa(blob_a, pae_cutoff=pae_cutoff)
+    db = unpack_l2d2_1aa(blob_b, pae_cutoff=pae_cutoff)
+    agg = {}
+    for d in (da, db):
+        ri_l = d['res_i'].tolist()
+        rj_l = d['res_j'].tolist()
+        rm_l = d['rank_mask'].tolist()
+        nr_l = d['n_ranks'].tolist()
+        cq_ij_l = np.clip(np.rint(d['clis_ij'] * 255.0), 0, 255).astype(np.int32).tolist()
+        cq_ji_l = np.clip(np.rint(d['clis_ji'] * 255.0), 0, 255).astype(np.int32).tolist()
+        pi_l = np.clip(np.rint(d['plddt_i']), 0, 100).astype(np.int32).tolist()
+        pj_l = np.clip(np.rint(d['plddt_j']), 0, 100).astype(np.int32).tolist()
+        for ri, rj, rm, nr, cq_ij, cq_ji, pi, pj in zip(ri_l, rj_l, rm_l, nr_l, cq_ij_l, cq_ji_l, pi_l, pj_l):
+            w = max(1, int(nr))
+            key = (ri, rj)
+            cur = agg.get(key)
+            if cur is None:
+                agg[key] = [rm, cq_ij * w, cq_ji * w, pi * w, pj * w, w]
+            else:
+                cur[0] |= rm
+                cur[1] += cq_ij * w
+                cur[2] += cq_ji * w
+                cur[3] += pi * w
+                cur[4] += pj * w
+                cur[5] += w
+    if not agg:
+        return b'', 0
+    keys = sorted(agg.keys())
+    n = len(keys)
+    ri_a = np.fromiter((k[0] for k in keys), dtype=np.uint16, count=n)
+    rj_a = np.fromiter((k[1] for k in keys), dtype=np.uint16, count=n)
+    di = np.empty(n, dtype=np.uint16); di[0] = ri_a[0]
+    if n > 1: di[1:] = ri_a[1:] - ri_a[:-1]
+    dj = np.empty(n, dtype=np.int16); dj[0] = rj_a[0]
+    if n > 1:
+        same_i = (di[1:] == 0)
+        dj[1:] = np.where(same_i, rj_a[1:].astype(np.int32) - rj_a[:-1].astype(np.int32), rj_a[1:]).astype(np.int16)
+    rm_a = np.empty(n, dtype=np.uint8)
+    cq_ij_a = np.empty(n, dtype=np.uint8)
+    cq_ji_a = np.empty(n, dtype=np.uint8)
+    pi_a = np.empty(n, dtype=np.uint8)
+    pj_a = np.empty(n, dtype=np.uint8)
+    for idx, k in enumerate(keys):
+        rm, cs_ij, cs_ji, pis, pjs, w = agg[k]
+        rm_a[idx] = rm & 0x1F
+        cq_ij_a[idx] = min(255, max(0, (cs_ij + w // 2) // w))
+        cq_ji_a[idx] = min(255, max(0, (cs_ji + w // 2) // w))
+        pi_a[idx] = min(100, max(0, (pis + w // 2) // w))
+        pj_a[idx] = min(100, max(0, (pjs + w // 2) // w))
+    raw = di.tobytes() + dj.tobytes() + rm_a.tobytes() + cq_ij_a.tobytes() + cq_ji_a.tobytes() + pi_a.tobytes() + pj_a.tobytes()
+    header = int(n).to_bytes(4, 'little')
+    if _L2D2_ZSTD_C is not None:
+        return _L2D3_MAGIC_ZSTD + header + _L2D2_ZSTD_C.compress(raw), n
+    return _L2D3_MAGIC_ZLIB + header + zlib.compress(raw, level=6), n
+
+
+def merge_l2d2_sidecars(master_path, shard_paths):
+    """Merge multiple batch .l2d.sqlite shards into one master .l2d.sqlite via ATTACH."""
+    os.makedirs(os.path.dirname(os.path.abspath(master_path)), exist_ok=True)
+    conn = sqlite3.connect(master_path)
+    conn.execute('PRAGMA journal_mode=DELETE;')
+    conn.execute('PRAGMA synchronous=NORMAL;')
+    conn.execute('CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;')
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS contacts_2d ('
+        'job_name TEXT NOT NULL, chain_i TEXT NOT NULL, chain_j TEXT NOT NULL, '
+        'len_i INTEGER NOT NULL, len_j INTEGER NOT NULL, best_ilis REAL NOT NULL, '
+        'n_contacts INTEGER NOT NULL, blob BLOB NOT NULL, '
+        'PRIMARY KEY (job_name, chain_i, chain_j)) WITHOUT ROWID;'
+    )
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS sequences ('
+        'seq_hash TEXT PRIMARY KEY, mol_type TEXT NOT NULL, '
+        'len INTEGER NOT NULL, seq TEXT NOT NULL) WITHOUT ROWID;'
+    )
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS job_chains ('
+        'job_name TEXT NOT NULL, chain TEXT NOT NULL, seq_hash TEXT NOT NULL, '
+        'PRIMARY KEY (job_name, chain)) WITHOUT ROWID;'
+    )
+    conn.commit()
+
+    merged_shards = 0
+    for sp in shard_paths:
+        if os.path.abspath(sp) == os.path.abspath(master_path):
+            continue
+        if not os.path.exists(sp):
+            print(f'[LIS] WARN: shard not found, skipping: {sp}', file=sys.stderr)
+            continue
+        conn.execute('ATTACH DATABASE ? AS shard;', (sp,))
+        conn.execute('INSERT OR IGNORE INTO meta (k, v) SELECT k, v FROM shard.meta;')
+        conn.execute(
+            'INSERT OR REPLACE INTO contacts_2d '
+            '(job_name, chain_i, chain_j, len_i, len_j, best_ilis, n_contacts, blob) '
+            'SELECT job_name, chain_i, chain_j, len_i, len_j, best_ilis, n_contacts, blob '
+            'FROM shard.contacts_2d;'
+        )
+        shard_tables = {
+            r[0] for r in conn.execute("SELECT name FROM shard.sqlite_master WHERE type='table';").fetchall()
+        }
+        if 'sequences' in shard_tables:
+            conn.execute(
+                'INSERT OR IGNORE INTO sequences (seq_hash, mol_type, len, seq) '
+                'SELECT seq_hash, mol_type, len, seq FROM shard.sequences;'
+            )
+        if 'job_chains' in shard_tables:
+            conn.execute(
+                'INSERT OR REPLACE INTO job_chains (job_name, chain, seq_hash) '
+                'SELECT job_name, chain, seq_hash FROM shard.job_chains;'
+            )
+        conn.commit()
+        conn.execute('DETACH DATABASE shard;')
+        merged_shards += 1
+
+    total_rows = int(conn.execute('SELECT COUNT(*) FROM contacts_2d;').fetchone()[0])
+    total_seqs = int(conn.execute('SELECT COUNT(*) FROM sequences;').fetchone()[0])
+    conn.close()
+    mb = os.path.getsize(master_path) / (1024.0 * 1024.0) if os.path.exists(master_path) else 0.0
+    print(f'[LIS] Merged {merged_shards} shard(s) -> {total_rows:,} pairs, {total_seqs:,} unique seqs ({mb:.2f} MB) in {master_path}')
+    return total_rows
+
+
+def _do_process(model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose=False, allow_pickle=False, collect_2d=False):
     """Process a single model. Returns (name, rank, rows, error_msg) tuple.
 
     Any unexpected exception (corrupt gz, truncated file, unreadable JSON, etc.)
@@ -2727,23 +3621,51 @@ def _do_process(model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose=F
     try:
         struct_text = read_fn(struct_path)
         if not struct_text or not isinstance(struct_text, str):
-            return name, rank, None, f'structure file unreadable: {struct_path}'
+            return name, rank, None, f'structure file unreadable: {struct_path}', None
 
-        pae = extract_pae(pae_path, read_fn, pae_key, allow_pickle=allow_pickle)
+        # Parse JSON PAE file ONCE (stripping unused huge arrays like contact_probs) and reuse
+        # for PAE, confidence scores, and AF3 token_chain_ids.
+        parsed_pae_json = None
+        if pae_path and _strip_compression_ext(pae_path).endswith('.json'):
+            _pae_raw = read_fn(pae_path)
+            if isinstance(_pae_raw, str):
+                _pae_stripped = _strip_unused_json_arrays(_pae_raw, keep_key=pae_key)
+                try:
+                    parsed_pae_json = _fast_json_loads(_pae_stripped)
+                except Exception:
+                    try:
+                        parsed_pae_json = _fast_json_loads(_pae_raw)
+                    except Exception:
+                        parsed_pae_json = None
+                del _pae_raw, _pae_stripped
+
+        pae = extract_pae(pae_path, read_fn, pae_key, allow_pickle=allow_pickle, parsed_data=parsed_pae_json)
         if pae is None:
             if pae_path and os.path.basename(pae_path).endswith(('.pkl', '.pickle')) and not allow_pickle:
                 return name, rank, None, (f'PAE is a pickle ({os.path.basename(pae_path)}); re-run with '
-                                          f'--allow-pickle to load it (only for files you trust).')
+                                          f'--allow-pickle to load it (only for files you trust).'), None
             return name, rank, None, (f'PAE not found or unreadable: {pae_path}. If this layout is '
-                                      f'unrecognised, declare it in a lis.json manifest (pae / pae_key) or pass --manifest.')
+                                      f'unrecognised, declare it in a lis.json manifest (pae / pae_key) or pass --manifest.'), None
         pae = np.nan_to_num(pae, nan=31.0)
 
-        scores = extract_confidence_scores(scores_path, read_fn)
+        scores = extract_confidence_scores(
+            scores_path, read_fn,
+            parsed_data=parsed_pae_json if (scores_path == pae_path and parsed_pae_json is not None) else None,
+        )
         if scores_path != pae_path and pae_path:
-            full_scores = extract_confidence_scores(pae_path, read_fn)
+            full_scores = extract_confidence_scores(pae_path, read_fn, parsed_data=parsed_pae_json)
             for k, v in full_scores.items():
                 if k not in scores:
                     scores[k] = v
+
+        # Extract token_chain_ids (tiny list of strings) and immediately free the large parsed PAE JSON dict
+        # so peak RAM stays minimal during analyze_single_model().
+        pae_token_chain_ids = (
+            parsed_pae_json.get('token_chain_ids')
+            if isinstance(parsed_pae_json, dict) and 'token_chain_ids' in parsed_pae_json
+            else None
+        )
+        del parsed_pae_json
 
         # AlphaPulldown: pull exact per-model iPTM and recover pTM from
         # ranking_debug.json (composite = 0.8·iPTM + 0.2·pTM → pTM = 5·comp − 4·iPTM).
@@ -2756,30 +3678,54 @@ def _do_process(model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose=F
         try:
             pairs = analyze_single_model(
                 struct_text, pae, scores, fmt, detected,
-                pae_path, read_fn, pae_cutoff, cb_cutoff)
+                pae_path, read_fn, pae_cutoff, cb_cutoff,
+                collect_2d=collect_2d,
+                parsed_pae_data={'token_chain_ids': pae_token_chain_ids} if pae_token_chain_ids is not None else None)
         except Exception as e:
-            return name, rank, None, f'analysis error: {e}'
+            return name, rank, None, f'analysis error: {e}', None
 
         rows = [format_row(name, rank, model_label, pair) for pair in pairs]
-        return name, rank, rows, None
+        c2d_items = None
+        if collect_2d:
+            pair_2d = [
+                (pair['ci'], pair['cj'], pair['lenI'], pair['lenJ'], pair['iLIS'], pair.get('_c2d'))
+                for pair in pairs
+                if pair.get('_c2d') is not None
+            ]
+            cseqs = pairs[0].get('_c2d_seqs') if pairs else None
+            c2d_items = (pair_2d, cseqs)
+        return name, rank, rows, None, c2d_items
     except EOFError as e:
-        return name, rank, None, f'corrupt gz (EOFError): {pae_path}: {e}'
+        return name, rank, None, f'corrupt gz (EOFError): {pae_path}: {e}', None
     except (OSError, zipfile.BadZipFile) as e:
-        return name, rank, None, f'I/O error reading {pae_path}: {type(e).__name__}: {e}'
+        return name, rank, None, f'I/O error reading {pae_path}: {type(e).__name__}: {e}', None
     except Exception as e:
-        return name, rank, None, f'unexpected error on {pae_path}: {type(e).__name__}: {e}'
+        return name, rank, None, f'unexpected error on {pae_path}: {type(e).__name__}: {e}', None
 
 
-def _process_one_sequential(model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose=False, allow_pickle=False):
+def _process_one_sequential(model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose=False, allow_pickle=False, collect_2d=False):
     """Sequential wrapper."""
-    return _do_process(model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose, allow_pickle)
+    return _do_process(model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose, allow_pickle, collect_2d)
+
+
+_MP_READER = None
+
+
+def _mp_init(file_map):
+    """Initialize per-worker reader (reuses open ZipFile handles across models)."""
+    global _MP_READER
+    _MP_READER = _make_dir_reader(file_map)
 
 
 def _mp_worker(args):
-    """Multiprocessing worker — creates its own read_fn from file_map."""
-    model_tuple, detected, pae_cutoff, cb_cutoff, file_map, verbose, allow_pickle = args
-    read_fn = _make_dir_reader(file_map)
-    return _do_process(model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose, allow_pickle)
+    """Multiprocessing worker — reuses worker-local cached reader for folders and zips."""
+    if len(args) == 7:
+        model_tuple, detected, pae_cutoff, cb_cutoff, verbose, allow_pickle, collect_2d = args
+        read_fn = _MP_READER
+    else:
+        model_tuple, detected, pae_cutoff, cb_cutoff, file_map, verbose, allow_pickle, collect_2d = args
+        read_fn = _make_dir_reader(file_map)
+    return _do_process(model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose, allow_pickle, collect_2d)
 
 
 def _sort_csv(filepath):
@@ -2819,7 +3765,8 @@ PLATFORM_LABELS = {
 
 def run(path, output=None, output_dir=None, pae_cutoff=12, cb_cutoff=8,
         platform=None, skip_existing=True, workers=1, verbose=False, manifest_path=None,
-        allow_pickle=False):
+        allow_pickle=False, save_2d_sidecar=False, min_ilis_2d=0.0,
+        sidecar_only=False, sidecar_out=None):
     """Run the LIS analysis pipeline.
 
     Processes each model independently, one at a time, appending CSV rows
@@ -2872,32 +3819,53 @@ def run(path, output=None, output_dir=None, pae_cutoff=12, cb_cutoff=8,
     os.makedirs(output_dir, exist_ok=True)
     output = os.path.join(output_dir, os.path.basename(output))
 
+    if sidecar_only:
+        save_2d_sidecar = True
+
+    sidecar_path = None
+    if save_2d_sidecar:
+        sidecar_path = sidecar_out or (re.sub(r'\.csv$', '', output) + '_2d_contacts.l2d.sqlite')
+
     # Load existing (name,rank) combos for skip-existing
     existing_keys = set()
-    if skip_existing and os.path.exists(output):
-        with open(output, 'r') as f:
-            for line in f:
-                parts = line.split(',')
-                if len(parts) >= 2 and parts[0] != 'name':
-                    existing_keys.add((parts[0], parts[1]))
-        if existing_keys:
-            print(f'[LIS] Found existing CSV with {len(existing_keys)} (name,rank) combo(s) -- will skip these')
+    existing_2d_jobs = set()
+    if skip_existing:
+        if sidecar_only and sidecar_path and os.path.exists(sidecar_path):
+            try:
+                _c = sqlite3.connect(f'file:{sidecar_path}?mode=ro', uri=True)
+                existing_2d_jobs = {r[0] for r in _c.execute('SELECT DISTINCT job_name FROM contacts_2d')}
+                _c.close()
+                if existing_2d_jobs:
+                    print(f'[LIS] Found existing 2D sidecar with {len(existing_2d_jobs)} job(s) -- will skip these')
+            except Exception:
+                pass
+        elif (not sidecar_only) and os.path.exists(output):
+            with open(output, 'r') as f:
+                for line in f:
+                    parts = line.split(',')
+                    if len(parts) >= 2 and parts[0] != 'name':
+                        existing_keys.add((parts[0], parts[1]))
+            if existing_keys:
+                print(f'[LIS] Found existing CSV with {len(existing_keys)} (name,rank) combo(s) -- will skip these')
 
     # Filter to models that need processing
-    models_todo = [m for m in models if (m[0], m[1]) not in existing_keys]
+    if sidecar_only:
+        models_todo = [m for m in models if m[0] not in existing_2d_jobs]
+    else:
+        models_todo = [m for m in models if (m[0], m[1]) not in existing_keys]
     total_skipped = len(models) - len(models_todo)
 
     if not models_todo:
         print(f'[LIS] All {total_skipped} model(s) already processed.')
-        # Still sort existing CSV
-        _sort_csv(output)
-        return output
+        if not sidecar_only:
+            _sort_csv(output)
+        return sidecar_path if sidecar_only else output
 
     print(f'[LIS] {len(models_todo)} to process' +
           (f', {total_skipped} skipped' if total_skipped > 0 else ''))
 
-    # Write header if file is new
-    if not os.path.exists(output) or not existing_keys:
+    # Write header if file is new (skipped in --2d-only mode)
+    if (not sidecar_only) and (not os.path.exists(output) or not existing_keys):
         with open(output, 'w') as f:
             f.write(CSV_HEADER + '\n')
 
@@ -2931,38 +3899,52 @@ def run(path, output=None, output_dir=None, pae_cutoff=12, cb_cutoff=8,
             # stdout is captured by a progress collector.
             print(f'\n[LIS] FAIL {name} rank={rank}: {err_msg}', file=sys.stderr, flush=True)
 
-    # Check if input is a folder (needed for multiprocessing — zip read_fn can't be pickled)
-    is_folder = os.path.isdir(path)
+    # file_map is picklable for folders, zips, and tar.zstd (each worker opens its own cached reader)
+    l2d_writer = None
+    if save_2d_sidecar and sidecar_path:
+        exp_ranks = defaultdict(int)
+        for m in models_todo:
+            exp_ranks[m[0]] += 1
+        l2d_writer = _L2D2StreamingWriter(
+            sidecar_path, exp_ranks, pae_cutoff, cb_cutoff, min_ilis_2d=min_ilis_2d
+        )
 
-    if workers > 1 and is_folder:
+    if workers > 1 and len(models_todo) > 1:
         from multiprocessing import Pool
 
-        # file_map is picklable (dict of str → str for folders)
         task_args = [
-            (m, detected, pae_cutoff, cb_cutoff, file_map, verbose, allow_pickle)
+            (m, detected, pae_cutoff, cb_cutoff, verbose, allow_pickle, save_2d_sidecar)
             for m in models_todo
         ]
 
-        with Pool(processes=workers) as pool:
-            for name, rank, result_rows, err_msg in pool.imap_unordered(_mp_worker, task_args):
-                if result_rows:
+        with Pool(processes=min(workers, len(models_todo)), initializer=_mp_init, initargs=(file_map,)) as pool:
+            for name, rank, result_rows, err_msg, c2d_items in pool.imap_unordered(_mp_worker, task_args):
+                if result_rows and (not sidecar_only):
                     with open(output, 'a') as f:
                         f.write('\n'.join(result_rows) + '\n')
+                if l2d_writer is not None:
+                    l2d_writer.add_model(name, rank, c2d_items)
                 _progress(name, rank, result_rows is not None, err_msg)
     else:
-        if workers > 1 and not is_folder:
-            print('[LIS] Note: parallel mode only works with folders (not zips). Using sequential.')
         for gi, model_tuple in enumerate(models_todo):
             name, rank = model_tuple[0], model_tuple[1]
-            name, rank, result_rows, err_msg = _process_one_sequential(
-                model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose, allow_pickle)
-            if result_rows:
+            name, rank, result_rows, err_msg, c2d_items = _process_one_sequential(
+                model_tuple, read_fn, detected, pae_cutoff, cb_cutoff, verbose, allow_pickle, save_2d_sidecar)
+            if result_rows and (not sidecar_only):
                 with open(output, 'a') as f:
                     f.write('\n'.join(result_rows) + '\n')
+            if l2d_writer is not None:
+                l2d_writer.add_model(name, rank, c2d_items)
             _progress(name, rank, result_rows is not None, err_msg)
 
     print()  # newline after progress bar
-    _sort_csv(output)
+    if not sidecar_only:
+        _sort_csv(output)
+
+    if l2d_writer is not None:
+        n_2d_saved = l2d_writer.close()
+        sc_kb = os.path.getsize(sidecar_path) / 1024.0 if os.path.exists(sidecar_path) else 0.0
+        print(f'[LIS] 2D 1-aa cLIS sidecar: {n_2d_saved} interacting pair(s), {l2d_writer.total_seqs} unique seq(s) ({sc_kb:.1f} KB) — {sidecar_path}')
 
     elapsed = _time.time() - t_start
     elapsed_str = f'{int(elapsed // 60)}m{int(elapsed % 60):02d}s' if elapsed >= 60 else f'{elapsed:.1f}s'
@@ -2971,7 +3953,8 @@ def run(path, output=None, output_dir=None, pae_cutoff=12, cb_cutoff=8,
         summary += f', {total_skipped} skipped'
     if total_failed > 0:
         summary += f', {total_failed} failed'
-    print(f'[LIS] {summary} in {elapsed_str} — {output}\n')
+    final_out = sidecar_path if sidecar_only else output
+    print(f'[LIS] {summary} in {elapsed_str} — {final_out}\n')
 
     # Clean up temp directory from tar.zstd extraction
     tmpdir = file_map.get('__tmpdir__')
@@ -2979,7 +3962,7 @@ def run(path, output=None, output_dir=None, pae_cutoff=12, cb_cutoff=8,
         shutil.rmtree(tmpdir, ignore_errors=True)
         print(f'[LIS] Cleaned up temp directory')
 
-    return output
+    return final_out
 
 
 # ============================================================================
@@ -3010,7 +3993,8 @@ Examples:
   python lis.py /path/to/predictions/ -w 4
         """,
     )
-    parser.add_argument('path', help='Path to folder or zip file with prediction outputs')
+    parser.add_argument('path', nargs='?', default=None,
+                        help='Path to folder or zip file with prediction outputs (omit when using --merge-2d)')
     parser.add_argument('--output', '-o', default=None,
                         help='Output CSV filename (default: <name>_lis_analysis.csv)')
     parser.add_argument('--output-dir', '-d', default=None,
@@ -3039,11 +4023,33 @@ Examples:
                         help="Keep a residue with no atoms in a PDB file (ColabFold writes none for an 'X') as an "
                              'empty placeholder, so residues after it stay aligned with the PAE matrix. Off by '
                              'default: such a residue is left out, as lis.py did before 2026-09-21.')
+    parser.add_argument('--save-2d-sidecar', action='store_true',
+                        help='Also write a compact 1-aa 2D cLIR contact sidecar (<output>_2d_contacts.l2d.sqlite) '
+                             'storing exact (res_i, res_j), 5-bit rank_mask, local cLIS (= (cut-PAE)/cut), and '
+                             'pLDDT_i/pLDDT_j merged across ranks (~500 B/interacting pair; streaming constant RAM).')
+    parser.add_argument('--2d-only', dest='sidecar_only', action='store_true',
+                        help='Write ONLY the .l2d.sqlite 2D sidecar without creating or modifying any CSV '
+                             '(useful when lis.py CSVs already exist).')
+    parser.add_argument('--sidecar-out', default=None,
+                        help='Explicit output path for the .l2d.sqlite sidecar file.')
+    parser.add_argument('--min-ilis-2d', type=float, default=0.0,
+                        help='Minimum best-rank iLIS required to store a pair in the 2D sidecar (default: 0.0; '
+                             'use 0.15 for 10M-pair proteome screens).')
+    parser.add_argument('--merge-2d', nargs='+', metavar=('MASTER_SQLITE', 'SHARD'),
+                        help='Merge multiple batch .l2d.sqlite shards into one master .l2d.sqlite: '
+                             'python lis.py --merge-2d master.l2d.sqlite batch_*.l2d.sqlite')
     args = parser.parse_args()
     if args.fill_residue_gaps:
         os.environ['LIS_FILL_RESIDUE_GAPS'] = '1'
 
-    if not os.path.exists(args.path):
+    if args.merge_2d:
+        if len(args.merge_2d) < 2:
+            print('[LIS] ERROR: --merge-2d requires MASTER_SQLITE followed by >= 1 shard file', file=sys.stderr)
+            sys.exit(1)
+        merge_l2d2_sidecars(args.merge_2d[0], args.merge_2d[1:])
+        return
+
+    if not args.path or not os.path.exists(args.path):
         print(f'[LIS] ERROR: Path not found: {args.path}', file=sys.stderr)
         sys.exit(1)
 
@@ -3051,7 +4057,9 @@ Examples:
         pae_cutoff=args.pae_cutoff, cb_cutoff=args.cb_cutoff,
         platform=args.platform, manifest_path=args.manifest,
         skip_existing=not args.no_skip_existing,
-        workers=args.workers, verbose=args.verbose, allow_pickle=args.allow_pickle)
+        workers=args.workers, verbose=args.verbose, allow_pickle=args.allow_pickle,
+        save_2d_sidecar=args.save_2d_sidecar, min_ilis_2d=args.min_ilis_2d,
+        sidecar_only=args.sidecar_only, sidecar_out=args.sidecar_out)
 
 
 if __name__ == '__main__':
